@@ -51,7 +51,7 @@ static_assert(FMTLOG_QUEUE_SIZE >= 4096, "FMTLOG_QUEUE_SIZE must be at least 409
 #  if defined(__GNUC__) || defined(__clang__)
 #    define FMTLOG_ALWAYS_INLINE inline __attribute__((always_inline))
 #  elif defined(_MSC_VER)
-#    define FMTLOG_ALWAYS_INLINE __forceinline
+#    define FMTLOG_ALWAYS_INLINE inline
 #  else
 #    define FMTLOG_ALWAYS_INLINE inline
 #  endif
