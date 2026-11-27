@@ -80,7 +80,7 @@ int main() {
   fmtlog::error("err msg");
   helper_function_call();
 
-  // Macro API + short macros
+  // Macro API + short macros + compiled C++20 _cf API
   logi("short macro {}", 123);
   FMTLOG_INFO("explicit macro {}", 456);
   FMTLOG_ONCE(fmtlog::Level::Warn, "once msg {}", 789);
@@ -88,11 +88,20 @@ int main() {
     fmtlog::log_limit(1h, fmtlog::Level::Info, "zero-macro limited {}", i);
     logil(1h, "macro limited {}", i);
   }
+#if FMTLOG_ENABLE_COMPILE
+  fmtlog::info("compiled cf {} {:.2f}"_cf, 321, 1.5);
+  fmtlog::info(fmtlog::compile("compiled loc {}"_cf), 654);
+#else
+  fmtlog::info("compiled cf {} {:.2f}", 321, 1.5);
+  fmtlog::info("compiled loc {}", 654);
+#endif
+  logi("macro named {a} val={0:.2f}", 3.14159, "a"_a = "ok");
+  logi("macro dyn {:.{}f}", 3.14159, 2);
 
   fmtlog::flush();
 
   auto& recs = captured();
-  CHECK(recs.size() == 10);
+  CHECK(recs.size() == 14);
   CHECK(recs[0].level == fmtlog::Level::Debug);
   CHECK(recs[0].thread_name == "main_t");
   // Value copy stayed 10, pointer &val became 77, shared_ptr became 88 before flush
@@ -109,9 +118,16 @@ int main() {
   CHECK(recs[7].body == "once msg 789");
   CHECK(recs[8].body == "zero-macro limited 0");
   CHECK(recs[9].body == "macro limited 0");
+  CHECK(recs[10].body == "compiled cf 321 1.50");
+  CHECK(recs[11].body == "compiled loc 654");
+#if FMTLOG_ENABLE_COMPILE
+  CHECK(recs[11].location.find("api_test.cc:") != std::string::npos);
+#endif
+  CHECK(recs[12].body == "macro named ok val=3.14");
+  CHECK(recs[13].body == "macro dyn 3.14");
 
   auto st = fmtlog::stats();
-  CHECK(st.logged == 10);
+  CHECK(st.logged == 14);
   CHECK(st.dropped == 0);
   CHECK(st.write_errors == 0);
 

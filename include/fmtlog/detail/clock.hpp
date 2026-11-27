@@ -245,15 +245,21 @@ public:
 
   void update(int64_t ts_ns) noexcept {
     if (ts_ns < 0) ts_ns = 0;
+    int64_t sub_ns = ts_ns - last_sec_ns_;
+    if (sub_ns >= 0 && sub_ns < 1'000'000'000LL) [[likely]] {
+      FixedStr<9>::format_uint(datetime_ + 20, 9, static_cast<uint64_t>(sub_ns));
+      return;
+    }
     if (ts_ns < hour_start_ns_ || ts_ns >= hour_end_ns_) [[unlikely]] {
       recompute_hour(ts_ns);
     }
     uint64_t rem = static_cast<uint64_t>(ts_ns - hour_start_ns_);
-    FixedStr<9>::format_uint(datetime_ + 20, 9, rem % 1'000'000'000ULL);
-    rem /= 1'000'000'000ULL;
-    FixedStr<2>::format_uint(datetime_ + 17, 2, rem % 60ULL);
-    rem /= 60ULL;
-    FixedStr<2>::format_uint(datetime_ + 14, 2, rem % 60ULL);
+    uint64_t sec_in_hour = rem / 1'000'000'000ULL;
+    uint64_t ns_in_sec = rem % 1'000'000'000ULL;
+    last_sec_ns_ = hour_start_ns_ + static_cast<int64_t>(sec_in_hour) * 1'000'000'000LL;
+    FixedStr<9>::format_uint(datetime_ + 20, 9, ns_in_sec);
+    FixedStr<2>::format_uint(datetime_ + 17, 2, sec_in_hour % 60ULL);
+    FixedStr<2>::format_uint(datetime_ + 14, 2, sec_in_hour / 60ULL);
   }
 
   fmt::string_view weekday() const noexcept { return {weekday_, 3}; }
@@ -310,6 +316,7 @@ private:
 
   int64_t hour_start_ns_{0};
   int64_t hour_end_ns_{-1};
+  int64_t last_sec_ns_{-1'000'000'001LL};
   char datetime_[29]{};
   char weekday_[3]{'S', 'u', 'n'};
   char month_name_[3]{'J', 'a', 'n'};

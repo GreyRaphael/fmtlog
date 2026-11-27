@@ -5,6 +5,16 @@
 #endif
 
 #include <fmt/format.h>
+#ifndef FMTLOG_DISABLE_COMPILE
+#  include <fmt/compile.h>
+#  ifndef FMTLOG_ENABLE_COMPILE
+#    define FMTLOG_ENABLE_COMPILE 1
+#  endif
+#else
+#  ifndef FMTLOG_ENABLE_COMPILE
+#    define FMTLOG_ENABLE_COMPILE 0
+#  endif
+#endif
 
 #include <chrono>
 #include <cstddef>

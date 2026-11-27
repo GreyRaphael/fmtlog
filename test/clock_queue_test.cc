@@ -121,6 +121,11 @@ static void test_tscns_and_date_cache() {
   CHECK(dc.ymd() == "2026-03-15");
   CHECK(dc.hms_ns() == "23:59:59.123456789");
 
+  // Same-second fast path (only nanoseconds change)
+  dc.update(ns_late + 500'000'000LL);
+  CHECK(dc.ymd() == "2026-03-15");
+  CHECK(dc.hms_ns() == "23:59:59.623456789");
+
   // Advance 2 seconds -> crosses midnight into 2026-03-16
   int64_t ns_next = ns_late + 2'000'000'000LL;
   dc.update(ns_next);
@@ -131,6 +136,12 @@ static void test_tscns_and_date_cache() {
   dc.update(ns_late);
   CHECK(dc.ymd() == "2026-03-15");
   CHECK(dc.hms_ns() == "23:59:59.123456789");
+
+  // Epoch timestamp 0 must initialize cleanly (not hit uninitialized fast path)
+  fmtlog::detail::DateCache dc_epoch;
+  dc_epoch.update(0);
+  CHECK(dc_epoch.ymd().size() == 10);
+  CHECK(dc_epoch.nanosecond() == "000000000");
 }
 
 int main() {

@@ -10,8 +10,8 @@
 
 * **纯 Header-Only 模块化架构**：基于 C++20 `inline` / `consteval` 机制天然 ODR 安全，默认以 `FMT_HEADER_ONLY=1` 集成 `{fmt} 12.2.1`，无需单独编译库文件即可开箱即用。
 * **C++20 现代易用 API + 极限性能宏双模式**：
-  * **零宏接口**：`fmtlog::info(...)` / `fmtlog::debug(...)` / `fmtlog::warn(...)` / `fmtlog::error(...)`，借助 `consteval` 与 `std::source_location` 自动捕获文件/行号/函数名并执行编译期格式串检查。
-  * **极限宏接口**：`FMTLOG_INFO(...)` / `logi(...)` 等宏保留 ~6.7–7.0 ns 级别前端延迟，支持编译期零开销裁剪（`FMTLOG_ACTIVE_LEVEL`）及全局短宏开关（`FMTLOG_NO_SHORT_MACROS`）。
+  * **零宏接口**：`fmtlog::info(...)` / `fmtlog::debug(...)` / `fmtlog::warn(...)` / `fmtlog::error(...)`，借助 `consteval` 与 `std::source_location` 自动捕获文件/行号/函数名并执行编译期格式串检查；配合 `{fmt} 12.2.1` C++20 字面量 `"..."_cf`（或 `fmtlog::compile("..."_cf)`）可直接启用编译期格式串展开。
+  * **极限宏接口**：`FMTLOG_INFO(...)` / `logi(...)` 默认自动集成 `FMT_COMPILE` 编译期格式化后端，兼顾 ~6.7 ns 前端延迟与超 600 万条/秒后台渲染吞吐。
 * **强内存模型与高并发安全**：
   * SPSC 队列全部采用 `std::atomic` / `std::atomic_ref` + `acquire`/`release` 内存序与缓存行对齐隔离，x86-64 与 ARM64 均内存安全。
   * `TSCNS` 采用标准 C++20 原子 Seqlock；后台轮询线程基于 `std::jthread` + `std::stop_token` + `std::condition_variable_any`，停止即刻唤醒刷盘。
@@ -29,6 +29,7 @@
 
 int main() {
   using namespace std::chrono_literals;
+  using namespace fmt::literals;
 
   // 一行式初始化（支持 C++20 指定初始化器）
   fmtlog::init({
@@ -48,7 +49,11 @@ int main() {
   fmtlog::warn("latency high: {:.2f} ms", 12.34);
   fmtlog::error("unexpected code: {}", -1);
 
-  // 2. 极限低延迟宏 API（可选）
+  // 1b. 零宏 + FMT_COMPILE 编译期格式串加速（可选传入 fmtlog::compile(...) 保留位置）
+  fmtlog::info("compiled cf fast path: {}"_cf, 2026);
+  fmtlog::info(fmtlog::compile("compiled with location: {}"_cf), "ok");
+
+  // 2. 极限低延迟宏 API（自动启用 FMT_COMPILE 编译期格式化）
   logi("fast macro path: {}", 42);
   logil(1s, "rate-limited at most once per second");
   logio("one-shot log without static site entry");
@@ -182,27 +187,27 @@ fmtlog::Stats st = fmtlog::stats();
 | `FMTLOG_ACTIVE_LEVEL` | `FMTLOG_LEVEL_DEBUG` | 编译期裁剪低于该级别的宏日志（`FMTLOG_LEVEL_DEBUG` .. `FMTLOG_LEVEL_OFF`） |
 | `FMTLOG_NO_CHECK_LEVEL` | 未定义 | 定义后关闭运行期级别判断，可进一步压榨极致热路径性能 |
 | `FMTLOG_NO_SHORT_MACROS` | 未定义 | 定义后禁用 `logd`/`logi`/`logw`/`loge` 等短宏，避免污染业务标识符 |
+| `FMTLOG_DISABLE_COMPILE` | 未定义 | 定义后关闭默认 `fmt/compile.h` 后端编译展开，减小目标文件体积并缩短编译时间 |
 | `FMTLOG_USE_COMPILED_FMT` | 未定义 | 定义后取消默认 `FMT_HEADER_ONLY=1`，改用编译版 `{fmt}` |
 
 ---
 
 ## 性能基准
 
-在 Linux x86-64 环境、GCC 11.2.1 `-O3`（Release）下运行内置基准测试 `fmtlog_bench` / `fmtlog_mt_bench`（源码见 [bench/bench.cc](bench/bench.cc)）：
+在 Linux x86-64（Intel Xeon Gold 6242R @ 3.10GHz）、GCC 11.2.1 `-O3` 下实测结果（[bench/bench.cc](bench/bench.cc)）：
 
-| 场景 | 平均前端延迟 | P50 | P99 |
+| 场景 | 原版 (`308b231`) | 当前优化版 (`HEAD`) | 提升 |
 | :--- | :---: | :---: | :---: |
-| Macro (`logi`): `staticString` | **6.66 ns** | 11.49 ns | 11.49 ns |
-| Macro (`logi`): `singleInteger` | **7.03 ns** | 10.86 ns | 11.51 ns |
-| Macro (`logi`): `twoIntegers` | **6.89 ns** | 11.51 ns | 12.15 ns |
-| Macro (`logi`): `singleDouble` | **7.03 ns** | 11.13 ns | 13.07 ns |
-| Macro (`logi`): `stringAndInt` | **11.02 ns** | 10.86 ns | 20.56 ns |
-| C++20 零宏 (`fmtlog::info`): `staticString` | **8.83 ns** | 10.86 ns | 11.51 ns |
-| C++20 零宏 (`fmtlog::info`): `singleInteger` | **8.63 ns** | 10.60 ns | 10.60 ns |
-| C++20 零宏 (`fmtlog::info`): `twoIntegers` | **8.38 ns** | 10.60 ns | 13.19 ns |
-| C++20 零宏 (`fmtlog::info`): `stringAndInt` | **13.14 ns** | 10.60 ns | 19.01 ns |
+| Macro (`logi`): `staticString` | 6.83 ns | **6.72 ns** | 持平微优 |
+| Macro (`logi`): `singleInteger` | 6.77 ns | **6.77 ns** | 持平 |
+| Macro (`logi`): `stringAndInt` | 9.56 ns | **9.53 ns** | 持平 |
+| Macro (`logio`): `logOnce` | 70.49 ns | **19.04 ns** | **快 3.70x** |
+| C++20 `_cf` 零宏: `singleInteger` | — | **6.74 ns** | 与宏持平 |
+| C++20 `_cf` 零宏: `stringAndInt` | — | **9.32 ns** | 零宏最快 |
+| **单线程纯后端格式化** (`/dev/null`) | 2.48 M msg/s | **6.35 M msg/s** | **2.56x** |
+| **4 线程并发全落盘 + 回调** (`FMTLOG_BLOCK=1`, 100万条) | 1.73 M msg/s | **4.18–4.75 M msg/s** (311–354 MB/s) | **2.4x–2.7x** |
 
-* **4 线程并发全落盘吞吐**（`FMTLOG_BLOCK=1`，4×250,000 = 1,000,000 条完整格式化文本写文件 + 回调）：最高实测 **2.01 M msg/s（166.2 MB/s）**，`dropped = 0`、`write_errors = 0`。
+> 以上多线程吞吐在同批 `fmtlog_mt_bench` 测试下 `dropped = 0`、`write_errors = 0`；实际跨 NUMA 线程调度下存在一定波动。
 
 ---
 

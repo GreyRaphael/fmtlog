@@ -241,21 +241,44 @@ static void test_pattern_and_sink() {
   dc.update(ts_ns);
 
   fmtlog::detail::HeaderPattern pat;
-  pat.compile("{YmdHMSF} {H}:{H} {s:<10} {l} [{fn}] [{t}] {{ok}} ");
+  pat.compile("{YmdHMSF} {H}:{H} {s:<10} {l:*^7} [{fn:.4s}] [{t:>6}] {{ok}} ");
   fmtlog::detail::MemoryBuffer out;
-  pat.format(out, dc, fmtlog::Level::Warn, "foo.cc:7", "/dir/foo.cc:7", "my_func", "worker1");
+  pat.format(out, dc, fmtlog::Level::Warn, "foo.cc:7", "/dir/foo.cc:7", "my_func", "w1");
   std::string hdr(out.data(), out.size());
-  CHECK(hdr == "2026-11-27 14:05:09.123456789 14:14 foo.cc:7   WRN [my_func] [worker1] {ok} ");
+  CHECK(hdr == "2026-11-27 14:05:09.123456789 14:14 foo.cc:7   **WRN** [my_f] [    w1] {ok} ");
+
+  // Compiled format roundtrip (0 args, pointer NullableRef, dynamic precision fallback)
+  {
+    using namespace fmtlog::detail;
+    alignas(64) char buf[512]{};
+    MemoryBuffer mout;
+    constexpr auto cf0 = FMT_COMPILE("plain text");
+    const char* p0 = format_to_buffer_compiled<decltype(cf0)>({}, buf, mout);
+    CHECK(p0 == buf);
+    CHECK(std::string(mout.data(), mout.size()) == "plain text");
+
+    mout.clear();
+    int v = 55;
+    std::size_t csz[1]{};
+    char* end = encode_args<0>(csz, buf, &v, 3.14159, 2);
+    constexpr auto cf1 = FMT_COMPILE("p={}, f={:.{}f}");
+    const char* dec =
+      format_to_buffer_compiled<decltype(cf1), int*, double, int>({}, buf, mout);
+    CHECK(dec == end);
+    CHECK(std::string(mout.data(), mout.size()) == "p=55, f=3.14");
+  }
 
   // Invalid header pattern must throw
-  bool bad_pat = false;
-  try {
-    pat.compile("{bad_placeholder}");
+  for (const char* bad : {"{bad_placeholder}", "{l:d}", "{0}", "{s:05}", "{l:.}"}) {
+    bool threw = false;
+    try {
+      pat.compile(bad);
+    }
+    catch (const fmt::format_error&) {
+      threw = true;
+    }
+    CHECK(threw);
   }
-  catch (const fmt::format_error&) {
-    bad_pat = true;
-  }
-  CHECK(bad_pat);
 
   // FileSink binary write & fpos tracking
   const char* tmp_path = "/tmp/fmtlog_sink_unit_test.bin";

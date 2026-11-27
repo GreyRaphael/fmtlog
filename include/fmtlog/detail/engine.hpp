@@ -300,6 +300,7 @@ public:
   void set_flush_buf_size(uint32_t bytes) noexcept {
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
     sink_.flush_buf_size = bytes;
+    membuf_.reserve(static_cast<std::size_t>(bytes) + 4096);
   }
 
   void flush_on(Level lv) noexcept {
@@ -367,8 +368,14 @@ public:
       return it->second;
     }
     std::string unnamed = unname_format(fmt_str, args...);
+    FormatToFn resolved_fn = fn;
+    if constexpr (sizeof...(Args) == 0) {
+      if (std::string_view(unnamed).find_first_of("{}") == std::string_view::npos) {
+        resolved_fn = format_to_plain_text;
+      }
+    }
     uint32_t id = next_log_id_++;
-    log_infos_.emplace_back(fn, std::move(unnamed), loc.file_name(), loc.line(),
+    log_infos_.emplace_back(resolved_fn, std::move(unnamed), loc.file_name(), loc.line(),
                             loc.function_name(), lv);
     has_new_log_infos_.store(true, std::memory_order_release);
     call_site_ids_.emplace(key, id);
@@ -463,8 +470,14 @@ public:
     uint32_t id = site_id.load(std::memory_order_acquire);
     if (id == 0) [[unlikely]] {
       try {
-        eng->register_log_info(site_id, format_to_buffer<Args...>, loc, lv,
-                               unname_format(fmt_str.str, args...));
+        std::string unnamed = unname_format(fmt_str.str, args...);
+        FormatToFn fn = format_to_buffer<Args...>;
+        if constexpr (sizeof...(Args) == 0) {
+          if (std::string_view(unnamed).find_first_of("{}") == std::string_view::npos) {
+            fn = format_to_plain_text;
+          }
+        }
+        eng->register_log_info(site_id, fn, loc, lv, std::move(unnamed));
         id = site_id.load(std::memory_order_acquire);
       }
       catch (...) {
@@ -472,9 +485,42 @@ public:
         return;
       }
     }
-    int64_t tsc = eng->tscns_.rdtsc();
+    int64_t tsc = TSCNS::rdtsc();
     eng->log(id, tsc, lv, std::forward<Args>(args)...);
   }
+
+#if FMTLOG_ENABLE_COMPILE
+  template <typename CompiledStr, typename... Args>
+  FMTLOG_ALWAYS_INLINE static void log_macro_compiled(std::atomic<uint32_t>& site_id,
+                                                       const std::source_location& loc, Level lv,
+                                                       CompiledStr, Args&&... args) noexcept {
+    Engine* eng = fast_instance();
+    if (eng == nullptr) [[unlikely]] {
+      return;
+    }
+    uint32_t id = site_id.load(std::memory_order_acquire);
+    if (id == 0) [[unlikely]] {
+      try {
+        if constexpr (has_named_args<Args...>()) {
+          constexpr fmt::string_view sv = static_cast<fmt::string_view>(CompiledStr());
+          eng->register_log_info(site_id, format_to_buffer<Args...>, loc, lv,
+                                 unname_format(sv, args...));
+        }
+        else {
+          eng->register_log_info(site_id, format_to_buffer_compiled<CompiledStr, Args...>, loc, lv,
+                                 std::string{});
+        }
+        id = site_id.load(std::memory_order_acquire);
+      }
+      catch (...) {
+        eng->dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+    }
+    int64_t tsc = TSCNS::rdtsc();
+    eng->log(id, tsc, lv, std::forward<Args>(args)...);
+  }
+#endif
 
   template <typename... Args>
   void log_once(const std::source_location& loc, Level lv, fmt::format_string<Args...> fmt_str,
@@ -483,25 +529,61 @@ public:
       return;
     }
     int64_t tsc = tscns_.rdtsc();
-    auto fmt_args = fmt::make_format_args(args...);
-    std::size_t fmt_len = 0;
+    auto& buf = tls_once_buf();
+    buf.clear();
     try {
-      auto cbuf = fmt::detail::counting_buffer<char>();
-      fmt::detail::vformat_to(cbuf, fmt_str.str, fmt_args);
-      fmt_len = cbuf.count();
+      fmt::vformat_to(fmt::appender(buf), fmt_str.str, fmt::make_format_args(args...));
     }
     catch (...) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
+    push_once_record(tsc, loc, lv, fmt::string_view(buf.data(), buf.size()));
+  }
 
+#if FMTLOG_ENABLE_COMPILE
+  template <typename CompiledStr, typename... Args>
+  void log_once_compiled(const std::source_location& loc, Level lv, CompiledStr,
+                         Args&&... args) noexcept {
+    if (g_destroyed.load(std::memory_order_relaxed)) [[unlikely]] {
+      return;
+    }
+    int64_t tsc = tscns_.rdtsc();
+    auto& buf = tls_once_buf();
+    buf.clear();
+    try {
+      if constexpr (has_named_args<Args...>()) {
+        constexpr fmt::string_view sv = static_cast<fmt::string_view>(CompiledStr());
+        fmt::vformat_to(fmt::appender(buf), sv, fmt::make_format_args(args...));
+      }
+      else {
+        CompiledFormatterFinish<CompiledStr>{}(buf, args...);
+      }
+    }
+    catch (...) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    push_once_record(tsc, loc, lv, fmt::string_view(buf.data(), buf.size()));
+  }
+#endif
+
+  TSCNS& tscns() noexcept { return tscns_; }
+
+private:
+  static MemoryBuffer& tls_once_buf() noexcept {
+    static thread_local MemoryBuffer buf;
+    return buf;
+  }
+
+  void push_once_record(int64_t tsc, const std::source_location& loc, Level lv,
+                        fmt::string_view body) noexcept {
     const char* file = loc.file_name();
     const char* func = loc.function_name();
     uint32_t line = loc.line();
-    // Payload: int64_t tsc + const char* file + const char* func + uint32_t line + formatted chars
     constexpr std::size_t kMetaBytes =
       sizeof(int64_t) + sizeof(const char*) + sizeof(const char*) + sizeof(uint32_t);
-    std::size_t payload_sz = kMetaBytes + fmt_len;
+    std::size_t payload_sz = kMetaBytes + body.size();
 
     if (payload_sz > SPSCVarQueue::max_payload_size()) [[unlikely]] {
       dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -522,14 +604,10 @@ public:
         out += sizeof(const char*);
         std::memcpy(out, &line, sizeof(uint32_t));
         out += sizeof(uint32_t);
-        try {
-          fmt::vformat_to(out, fmt_str.str, fmt_args);
-          header->log_id = static_cast<uint32_t>(lv);
+        if (body.size() > 0) {
+          std::memcpy(out, body.data(), body.size());
         }
-        catch (...) {
-          header->log_id = kDroppedLogId;
-          dropped_.fetch_add(1, std::memory_order_relaxed);
-        }
+        header->log_id = static_cast<uint32_t>(lv);
         header->publish(alloc_sz);
         return;
       }
@@ -545,9 +623,6 @@ public:
     dropped_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  TSCNS& tscns() noexcept { return tscns_; }
-
-private:
   struct StaticLogInfo
   {
     StaticLogInfo(FormatToFn fn, std::string fmt_str, const char* f, uint32_t l, const char* func_p,
@@ -843,27 +918,73 @@ private:
 
     if (bg_thread_buffers_.empty()) return;
 
-    for (std::size_t i = bg_thread_buffers_.size() / 2 + 1; i > 0; --i) {
-      adjust_heap(i - 1);
-    }
+    if (bg_thread_buffers_.size() == 1) {
+      auto& node = bg_thread_buffers_[0];
+      const auto* h = node.header;
+      if (h != nullptr) {
+        node.refresh_name();
+        do {
+          if (h->log_id >= bg_log_infos_.size()) [[unlikely]] {
+            drain_pending_log_infos();
+            if (h->log_id >= bg_log_infos_.size()) break;
+          }
+          int64_t msg_tsc = 0;
+          std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
+          if (msg_tsc > cutoff_tsc) break;
 
-    while (true) {
-      auto& top = bg_thread_buffers_[0];
-      const auto* h = top.header;
-      if (h == nullptr) break;
-      if (h->log_id >= bg_log_infos_.size()) [[unlikely]] {
-        drain_pending_log_infos();
-        if (h->log_id >= bg_log_infos_.size()) break;
+          handle_log(node.cached_name, h);
+          node.tb->queue.pop();
+          h = node.tb->queue.front();
+          node.header = h;
+        } while (h != nullptr);
       }
-      int64_t msg_tsc = 0;
-      std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
-      if (msg_tsc > cutoff_tsc) break;
+    }
+    else {
+      for (std::size_t i = bg_thread_buffers_.size() / 2 + 1; i > 0; --i) {
+        adjust_heap(i - 1);
+      }
 
-      top.refresh_name();
-      handle_log(top.cached_name, h);
-      top.tb->queue.pop();
-      top.header = top.tb->queue.front();
-      adjust_heap(0);
+      const std::size_t n = bg_thread_buffers_.size();
+      while (true) {
+        auto& top = bg_thread_buffers_[0];
+        const auto* h = top.header;
+        if (h == nullptr) break;
+
+        int64_t msg_tsc = 0;
+        std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
+        if (msg_tsc > cutoff_tsc) break;
+
+        int64_t batch_limit = cutoff_tsc;
+        if (const auto* c1 = bg_thread_buffers_[1].header) {
+          int64_t t1 = 0;
+          std::memcpy(&t1, c1->payload(), sizeof(int64_t));
+          if (t1 < batch_limit) batch_limit = t1;
+        }
+        if (n > 2) {
+          if (const auto* c2 = bg_thread_buffers_[2].header) {
+            int64_t t2 = 0;
+            std::memcpy(&t2, c2->payload(), sizeof(int64_t));
+            if (t2 < batch_limit) batch_limit = t2;
+          }
+        }
+
+        top.refresh_name();
+        do {
+          if (h->log_id >= bg_log_infos_.size()) [[unlikely]] {
+            drain_pending_log_infos();
+            if (h->log_id >= bg_log_infos_.size()) goto done_heap_drain;
+          }
+          handle_log(top.cached_name, h);
+          top.tb->queue.pop();
+          h = top.tb->queue.front();
+          top.header = h;
+          if (h == nullptr) break;
+          std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
+        } while (msg_tsc <= batch_limit);
+
+        adjust_heap(0);
+      }
+    done_heap_drain:;
     }
 
     if (membuf_.size() == 0) return;

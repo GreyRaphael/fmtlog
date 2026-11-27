@@ -2,13 +2,27 @@
 
 #include "fmtlog/api.hpp"
 
+#if FMTLOG_ENABLE_COMPILE
+#  define FMTLOG_DISPATCH_MACRO(site_id, loc, level, format, ...)                                  \
+    ::fmtlog::detail::Engine::log_macro_compiled(                                                  \
+      (site_id), (loc), (level), FMT_COMPILE(format) __VA_OPT__(, ) __VA_ARGS__)
+#  define FMTLOG_DISPATCH_ONCE(eng, loc, level, format, ...)                                       \
+    (eng)->log_once_compiled((loc), (level), FMT_COMPILE(format) __VA_OPT__(, ) __VA_ARGS__)
+#else
+#  define FMTLOG_DISPATCH_MACRO(site_id, loc, level, format, ...)                                  \
+    ::fmtlog::detail::Engine::log_macro(                                                           \
+      (site_id), (loc), (level), (format) __VA_OPT__(, ) __VA_ARGS__)
+#  define FMTLOG_DISPATCH_ONCE(eng, loc, level, format, ...)                                       \
+    (eng)->log_once((loc), (level), (format) __VA_OPT__(, ) __VA_ARGS__)
+#endif
+
 #define FMTLOG(level, format, ...)                                                                 \
   do {                                                                                             \
     if (!::fmtlog::check_level(level)) {                                                           \
       break;                                                                                       \
     }                                                                                              \
     static ::std::atomic<::std::uint32_t> fmtlog_site_id{0};                                       \
-    ::fmtlog::detail::Engine::log_macro(                                                           \
+    FMTLOG_DISPATCH_MACRO(                                                                         \
       fmtlog_site_id, ::std::source_location::current(), (level),                                  \
       (format) __VA_OPT__(, ) __VA_ARGS__);                                                        \
   } while (false)
@@ -24,7 +38,7 @@
     }                                                                                              \
     static ::std::atomic<::std::uint32_t> fmtlog_site_id{0};                                       \
     static ::std::atomic<::std::int64_t> fmtlog_limit_ns{0};                                       \
-    ::std::int64_t fmtlog_tsc = fmtlog_eng->tscns().rdtsc();                                       \
+    ::std::int64_t fmtlog_tsc = ::fmtlog::detail::TSCNS::rdtsc();                                  \
     ::std::int64_t fmtlog_now_ns = fmtlog_eng->tscns().tsc2ns(fmtlog_tsc);                         \
     ::std::int64_t fmtlog_next_ns = fmtlog_limit_ns.load(::std::memory_order_relaxed);             \
     if (fmtlog_now_ns < fmtlog_next_ns) {                                                          \
@@ -35,7 +49,7 @@
                                                  ::std::memory_order_relaxed)) {                   \
       break;                                                                                       \
     }                                                                                              \
-    ::fmtlog::detail::Engine::log_macro(                                                           \
+    FMTLOG_DISPATCH_MACRO(                                                                         \
       fmtlog_site_id, ::std::source_location::current(), (level),                                  \
       (format) __VA_OPT__(, ) __VA_ARGS__);                                                        \
   } while (false)
@@ -46,7 +60,7 @@
       break;                                                                                       \
     }                                                                                              \
     if (auto* fmtlog_eng = ::fmtlog::detail::Engine::fast_instance()) {                            \
-      fmtlog_eng->log_once(::std::source_location::current(), (level),                             \
+      FMTLOG_DISPATCH_ONCE(fmtlog_eng, ::std::source_location::current(), (level),                 \
                            (format) __VA_OPT__(, ) __VA_ARGS__);                                   \
     }                                                                                              \
   } while (false)

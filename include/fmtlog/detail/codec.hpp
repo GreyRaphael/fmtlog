@@ -340,23 +340,55 @@ FMTLOG_ALWAYS_INLINE char* encode_args(const std::size_t* cstring_sizes, char* o
 
 using MemoryBuffer = fmt::basic_memory_buffer<char, 10000>;
 
-template <typename... DecodedArgs>
-FMTLOG_ALWAYS_INLINE const char* finish_decode_and_format(const char* in, MemoryBuffer& out,
-                                                          fmt::string_view fmt_str,
-                                                          DecodedArgs&... decoded) {
-  fmt::vformat_to(fmt::appender(out), fmt_str, fmt::make_format_args(decoded...));
-  return in;
+template <typename... Args>
+consteval bool has_named_args() noexcept {
+  return (NamedArg<Args> || ...);
 }
 
-template <typename Arg, typename... RestArgs, typename... DecodedArgs>
+inline const char* format_to_plain_text(fmt::string_view fmt_str, const char* data,
+                                          MemoryBuffer& out) {
+  out.append(fmt_str.data(), fmt_str.data() + fmt_str.size());
+  return data;
+}
+
+#if FMTLOG_ENABLE_COMPILE
+template <typename CompiledStr>
+struct CompiledFormatterFinish
+{
+  template <typename... DecodedArgs>
+  FMTLOG_ALWAYS_INLINE void operator()(MemoryBuffer& out, DecodedArgs&... decoded) const {
+    constexpr auto compiled = fmt::detail::compile<DecodedArgs...>(CompiledStr());
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(compiled)>,
+                                 fmt::detail::unknown_format>) {
+      constexpr fmt::string_view sv = static_cast<fmt::string_view>(CompiledStr());
+      fmt::vformat_to(fmt::appender(out), sv, fmt::make_format_args(decoded...));
+    }
+    else {
+      fmt::format_to(fmt::appender(out), compiled, decoded...);
+    }
+  }
+};
+#endif
+
+template <bool IsCompiled, typename CompiledOrVoid, typename Arg, typename... RestArgs,
+          typename... DecodedArgs>
 const char* decode_and_format_step(const char* in, MemoryBuffer& out, fmt::string_view fmt_str,
                                    DecodedArgs&... decoded) {
   auto forward_step = [&](const char* next_in, auto& val) -> const char* {
     if constexpr (sizeof...(RestArgs) == 0) {
-      return finish_decode_and_format(next_in, out, fmt_str, decoded..., val);
+      if constexpr (IsCompiled) {
+#if FMTLOG_ENABLE_COMPILE
+        CompiledFormatterFinish<CompiledOrVoid>{}(out, decoded..., val);
+#endif
+      }
+      else {
+        fmt::vformat_to(fmt::appender(out), fmt_str, fmt::make_format_args(decoded..., val));
+      }
+      return next_in;
     }
     else {
-      return decode_and_format_step<RestArgs...>(next_in, out, fmt_str, decoded..., val);
+      return decode_and_format_step<IsCompiled, CompiledOrVoid, RestArgs...>(
+        next_in, out, fmt_str, decoded..., val);
     }
   };
 
@@ -413,12 +445,26 @@ const char* decode_and_format_step(const char* in, MemoryBuffer& out, fmt::strin
 template <typename... Args>
 const char* format_to_buffer(fmt::string_view fmt_str, const char* data, MemoryBuffer& out) {
   if constexpr (sizeof...(Args) == 0) {
-    return finish_decode_and_format(data, out, fmt_str);
+    fmt::vformat_to(fmt::appender(out), fmt_str, fmt::make_format_args());
+    return data;
   }
   else {
-    return decode_and_format_step<Args...>(data, out, fmt_str);
+    return decode_and_format_step<false, void, Args...>(data, out, fmt_str);
   }
 }
+
+#if FMTLOG_ENABLE_COMPILE
+template <typename CompiledStr, typename... Args>
+const char* format_to_buffer_compiled(fmt::string_view, const char* data, MemoryBuffer& out) {
+  if constexpr (sizeof...(Args) == 0) {
+    CompiledFormatterFinish<CompiledStr>{}(out);
+    return data;
+  }
+  else {
+    return decode_and_format_step<true, CompiledStr, Args...>(data, out, fmt::string_view{});
+  }
+}
+#endif
 
 template <std::size_t Idx, std::size_t NamedIdx>
 constexpr void collect_named_args(fmt::detail::named_arg_info<char>*) noexcept {}

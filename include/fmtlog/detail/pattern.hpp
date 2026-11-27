@@ -6,12 +6,15 @@
 
 #include <array>
 #include <cstdint>
-#include <iterator>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace fmtlog::detail {
 
+// Pre-compiled segment-based header formatter.
+// Replaces runtime vformat_to & basic_format_arg construction with direct
+// memory appends and padding fills while enforcing full {fmt} string spec syntax.
 class HeaderPattern
 {
 public:
@@ -31,13 +34,25 @@ public:
       {"YmdHMSf", 24}, {"YmdHMSF", 25},
     }};
 
-    std::array<int8_t, 26> token_to_slot{};
-    token_to_slot.fill(-1);
-    std::vector<uint8_t> used_tokens;
-    used_tokens.reserve(8);
+    std::vector<Segment> segs;
+    std::string lits;
+    lits.reserve(pattern.size());
 
-    std::string compiled;
-    compiled.reserve(pattern.size() + 16);
+    auto push_literal_char = [&](char ch) {
+      if (!segs.empty() && segs.back().kind == Segment::Kind::Literal) {
+        lits.push_back(ch);
+        ++segs.back().lit_len;
+      }
+      else {
+        uint32_t offset = static_cast<uint32_t>(lits.size());
+        lits.push_back(ch);
+        Segment s{};
+        s.kind = Segment::Kind::Literal;
+        s.lit_offset = offset;
+        s.lit_len = 1;
+        segs.push_back(s);
+      }
+    };
 
     const char* data = pattern.data();
     const std::size_t n = pattern.size();
@@ -47,7 +62,7 @@ public:
       char c = data[i];
       if (c == '}') {
         if (i + 1 < n && data[i + 1] == '}') {
-          compiled.append("}}");
+          push_literal_char('}');
           i += 2;
         }
         else {
@@ -56,7 +71,7 @@ public:
         continue;
       }
       if (c != '{') {
-        compiled.push_back(c);
+        push_literal_char(c);
         ++i;
         continue;
       }
@@ -64,12 +79,11 @@ public:
         fmt::report_error("unclosed '{' in header pattern");
       }
       if (data[i + 1] == '{') {
-        compiled.append("{{");
+        push_literal_char('{');
         i += 2;
         continue;
       }
 
-      compiled.push_back('{');
       ++i;
       if (!fmt::detail::is_name_start(data[i])) {
         fmt::report_error("header pattern requires named placeholders");
@@ -91,71 +105,178 @@ public:
         fmt::report_error("unknown placeholder in header pattern");
       }
 
-      int8_t& slot = token_to_slot[static_cast<std::size_t>(token_id)];
-      if (slot < 0) {
-        slot = static_cast<int8_t>(used_tokens.size());
-        used_tokens.push_back(static_cast<uint8_t>(token_id));
-      }
-      fmt::format_to(std::back_inserter(compiled), "{}", static_cast<int>(slot));
+      Segment seg{};
+      seg.kind = Segment::Kind::Token;
+      seg.token_id = static_cast<uint8_t>(token_id);
 
       if (i < n && data[i] == ':') {
-        int depth = 0;
-        while (i < n) {
-          char sc = data[i];
-          if (sc == '{') {
-            ++depth;
+        ++i;
+        std::size_t spec_start = i;
+        while (i < n && data[i] != '}') {
+          if (data[i] == '{') {
+            fmt::report_error("dynamic format specifiers not supported in header pattern");
           }
-          else if (sc == '}') {
-            if (depth == 0) break;
-            --depth;
-          }
-          compiled.push_back(sc);
           ++i;
         }
+        parse_spec(fmt::string_view(data + spec_start, i - spec_start), seg);
       }
+
       if (i >= n || data[i] != '}') {
         fmt::report_error("unclosed '{' in header pattern");
       }
-      compiled.push_back('}');
       ++i;
+      segs.push_back(seg);
     }
 
-    // Validate format specifiers eagerly using sample string_view values.
-    std::array<fmt::basic_format_arg<fmt::format_context>, 26> sample_args{};
-    fmt::string_view sample("sample");
-    for (std::size_t k = 0; k < used_tokens.size(); ++k) {
-      sample_args[k] = fmt::basic_format_arg<fmt::format_context>(sample);
-    }
-    auto cbuf = fmt::detail::counting_buffer<char>();
-    fmt::detail::vformat_to(
-      cbuf, fmt::string_view(compiled),
-      fmt::basic_format_args<fmt::format_context>(sample_args.data(),
-                                                  static_cast<int>(used_tokens.size())));
-
-    compiled_ = std::move(compiled);
-    used_tokens_ = std::move(used_tokens);
+    segments_ = std::move(segs);
+    literal_storage_ = std::move(lits);
   }
 
   FMTLOG_ALWAYS_INLINE void format(MemoryBuffer& out, const DateCache& dc, Level lv,
                                    fmt::string_view short_loc, fmt::string_view full_loc,
                                    fmt::string_view func, fmt::string_view thread_name) const {
-    if (compiled_.empty()) return;
+    if (segments_.empty()) return;
 
-    std::array<fmt::basic_format_arg<fmt::format_context>, 26> arg_buf;
-    const std::size_t count = used_tokens_.size();
-    for (std::size_t idx = 0; idx < count; ++idx) {
-      arg_buf[idx] = fmt::basic_format_arg<fmt::format_context>(
-        resolve_token(used_tokens_[idx], dc, lv, short_loc, full_loc, func, thread_name));
+    const char* lits = literal_storage_.data();
+    for (const auto& seg : segments_) {
+      if (seg.kind == Segment::Kind::Literal) {
+        out.append(lits + seg.lit_offset, lits + seg.lit_offset + seg.lit_len);
+        continue;
+      }
+      fmt::string_view sv =
+        resolve_token(seg.token_id, dc, lv, short_loc, full_loc, func, thread_name);
+      if (seg.has_precision && sv.size() > seg.precision) [[unlikely]] {
+        sv = fmt::string_view(sv.data(), seg.precision);
+      }
+      if (sv.size() >= seg.width) [[likely]] {
+        out.append(sv.data(), sv.data() + sv.size());
+      }
+      else {
+        append_padded(out, sv, seg.width, seg.align, seg.fill);
+      }
     }
-
-    fmt::vformat_to(
-      fmt::appender(out), fmt::string_view(compiled_),
-      fmt::basic_format_args<fmt::format_context>(arg_buf.data(), static_cast<int>(count)));
   }
 
-  fmt::string_view compiled_pattern() const noexcept { return compiled_; }
-
 private:
+  enum class Align : uint8_t
+  {
+    Left = 0,
+    Right = 1,
+    Center = 2,
+  };
+
+  struct Segment
+  {
+    enum class Kind : uint8_t
+    {
+      Literal = 0,
+      Token = 1,
+    };
+
+    Kind kind{Kind::Literal};
+    uint8_t token_id{0};
+    Align align{Align::Left};
+    char fill{' '};
+    bool has_precision{false};
+    uint16_t width{0};
+    uint16_t precision{0};
+    uint32_t lit_offset{0};
+    uint32_t lit_len{0};
+  };
+
+  static bool is_align_char(char ch) noexcept { return ch == '<' || ch == '>' || ch == '^'; }
+
+  static Align to_align(char ch) noexcept {
+    if (ch == '>') return Align::Right;
+    if (ch == '^') return Align::Center;
+    return Align::Left;
+  }
+
+  static void parse_spec(fmt::string_view spec, Segment& seg) {
+    std::size_t p = 0;
+    const std::size_t len = spec.size();
+
+    if (p + 1 < len && is_align_char(spec[p + 1])) {
+      seg.fill = spec[p];
+      seg.align = to_align(spec[p + 1]);
+      p += 2;
+    }
+    else if (p < len && is_align_char(spec[p])) {
+      seg.fill = ' ';
+      seg.align = to_align(spec[p]);
+      p += 1;
+    }
+
+    if (p < len && spec[p] >= '0' && spec[p] <= '9') {
+      if (spec[p] == '0') {
+        fmt::report_error("invalid format specifier in header pattern");
+      }
+      uint32_t w = 0;
+      while (p < len && spec[p] >= '0' && spec[p] <= '9') {
+        w = w * 10u + static_cast<uint32_t>(spec[p] - '0');
+        if (w > 65535u) {
+          fmt::report_error("width too large in header pattern");
+        }
+        ++p;
+      }
+      seg.width = static_cast<uint16_t>(w);
+    }
+
+    if (p < len && spec[p] == '.') {
+      ++p;
+      if (p >= len || spec[p] < '0' || spec[p] > '9') {
+        fmt::report_error("invalid precision in header pattern");
+      }
+      uint32_t pr = 0;
+      while (p < len && spec[p] >= '0' && spec[p] <= '9') {
+        pr = pr * 10u + static_cast<uint32_t>(spec[p] - '0');
+        if (pr > 65535u) {
+          fmt::report_error("precision too large in header pattern");
+        }
+        ++p;
+      }
+      seg.precision = static_cast<uint16_t>(pr);
+      seg.has_precision = true;
+    }
+
+    if (p < len && spec[p] == 's') {
+      ++p;
+    }
+
+    if (p != len) {
+      fmt::report_error("invalid format specifier in header pattern");
+    }
+  }
+
+  static FMTLOG_ALWAYS_INLINE void append_fill(MemoryBuffer& out, std::size_t count, char fill) {
+    if (count == 0) return;
+    std::size_t cur = out.size();
+    out.resize(cur + count);
+    std::memset(out.data() + cur, static_cast<unsigned char>(fill), count);
+  }
+
+  static void append_padded(MemoryBuffer& out, fmt::string_view sv, std::size_t width, Align align,
+                            char fill) {
+    std::size_t pad = width - sv.size();
+    switch (align) {
+      case Align::Left:
+        out.append(sv.data(), sv.data() + sv.size());
+        append_fill(out, pad, fill);
+        break;
+      case Align::Right:
+        append_fill(out, pad, fill);
+        out.append(sv.data(), sv.data() + sv.size());
+        break;
+      case Align::Center: {
+        std::size_t left = pad / 2;
+        append_fill(out, left, fill);
+        out.append(sv.data(), sv.data() + sv.size());
+        append_fill(out, pad - left, fill);
+        break;
+      }
+    }
+  }
+
   static FMTLOG_ALWAYS_INLINE fmt::string_view resolve_token(
     uint8_t id, const DateCache& dc, Level lv, fmt::string_view short_loc,
     fmt::string_view full_loc, fmt::string_view func, fmt::string_view thread_name) noexcept {
@@ -190,8 +311,8 @@ private:
     }
   }
 
-  std::string compiled_;
-  std::vector<uint8_t> used_tokens_;
+  std::vector<Segment> segments_;
+  std::string literal_storage_;
 };
 
 } // namespace fmtlog::detail

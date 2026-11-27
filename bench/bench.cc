@@ -16,7 +16,6 @@ static void run_frontend_case(const char* name, Fn&& fn) {
   fmtlog::flush();
   auto before_stats = fmtlog::stats();
 
-  // Warmup once (registers log site & ensures TLS buffer is ready)
   fn(0);
   fmtlog::flush();
 
@@ -33,9 +32,7 @@ static void run_frontend_case(const char* name, Fn&& fn) {
   auto after_stats = fmtlog::stats();
   uint64_t dropped = after_stats.dropped - before_stats.dropped;
 
-  // Per-call TSC latency distribution (subtract empty rdtsc overhead)
-  std::vector<double> samples;
-  samples.resize(kRecords);
+  std::vector<double> samples(kRecords);
   auto& tscns = fmtlog::detail::Engine::instance().tscns();
   double ghz = tscns.get_tsc_ghz();
 
@@ -65,10 +62,42 @@ static void run_frontend_case(const char* name, Fn&& fn) {
              name, avg_ns, p50, p99, p999, dropped);
 }
 
-static void run_single_thread_benchmarks() {
+static void run_backend_throughput() {
   fmtlog::init({
+    .filename = "/dev/null",
+    .truncate = true,
     .level = fmtlog::Level::Info,
+    .header_pattern = "{HMSf} {s:<16} {l}[{t:<6}] ",
+    .flush_buf_size = 64 * 1024,
   });
+  fmtlog::set_thread_name("bench");
+  std::string sample_str = "hello_fmtlog_world";
+
+  constexpr int kRounds = 5;
+  std::vector<double> mps;
+  for (int r = 0; r < kRounds; ++r) {
+    double poll_sec = 0.0;
+    constexpr int kChunks = 20;
+    constexpr int kPerChunk = 10'000;
+    for (int c = 0; c < kChunks; ++c) {
+      for (int i = 0; i < kPerChunk; ++i) {
+        logi("backend str={}, id={}, val={:.2f}", sample_str, i, i * 1.25);
+      }
+      auto t0 = std::chrono::steady_clock::now();
+      fmtlog::flush();
+      auto t1 = std::chrono::steady_clock::now();
+      poll_sec += std::chrono::duration<double>(t1 - t0).count();
+    }
+    mps.push_back((static_cast<double>(kChunks * kPerChunk) / 1e6) / poll_sec);
+  }
+  std::sort(mps.begin(), mps.end());
+  fmt::print("Backend (format+/dev/null)       median={:6.2f} M msg/s\n", mps[kRounds / 2]);
+  fmtlog::close_log_file();
+}
+
+static void run_single_thread_benchmarks() {
+  using namespace fmt::literals;
+  fmtlog::init({.level = fmtlog::Level::Info});
   fmtlog::close_log_file();
   fmtlog::set_callback(nullptr);
   fmtlog::preallocate();
@@ -76,7 +105,6 @@ static void run_single_thread_benchmarks() {
   std::string sample_str = "hello_fmtlog_world";
 
   fmt::print("=== Single-thread Front-end Latency (10,000 msgs/case) ===\n");
-
   run_frontend_case("Macro: staticString", [](int) { logi("Simple static log message"); });
   run_frontend_case("Macro: singleInteger", [](int i) { logi("Single integer arg: {}", i); });
   run_frontend_case("Macro: twoIntegers",
@@ -85,16 +113,20 @@ static void run_single_thread_benchmarks() {
                     [](int i) { logi("Single double arg: {:.3f}", i * 1.25); });
   run_frontend_case("Macro: stringAndInt",
                     [&](int i) { logi("Mixed str={}, id={}", sample_str, i); });
+  run_frontend_case("Macro: logOnce",
+                    [](int i) { logio("Once integer arg: {}", i); });
 
   run_frontend_case("C++20: staticString", [](int) { fmtlog::info("Simple static log message"); });
   run_frontend_case("C++20: singleInteger",
                     [](int i) { fmtlog::info("Single integer arg: {}", i); });
-  run_frontend_case("C++20: twoIntegers",
-                    [](int i) { fmtlog::info("Two integer args: {}, {}", i, i + 1); });
-  run_frontend_case("C++20: singleDouble",
-                    [](int i) { fmtlog::info("Single double arg: {:.3f}", i * 1.25); });
   run_frontend_case("C++20: stringAndInt",
                     [&](int i) { fmtlog::info("Mixed str={}, id={}", sample_str, i); });
+  run_frontend_case("C++20 _cf: singleInteger",
+                    [](int i) { fmtlog::info("Single integer arg: {}"_cf, i); });
+  run_frontend_case("C++20 _cf: stringAndInt",
+                    [&](int i) { fmtlog::info("Mixed str={}, id={}"_cf, sample_str, i); });
+
+  run_backend_throughput();
 }
 #else
 
@@ -104,8 +136,16 @@ static void bench_cb(const fmtlog::RecordView& rec) {
   g_cb_bytes.fetch_add(rec.message.size() + 1, std::memory_order_relaxed);
 }
 
-static void run_multithread_throughput(bool use_cpp20_api) {
+enum class MtMode
+{
+  Macro,
+  Cpp20Runtime,
+  Cpp20Compiled,
+};
+
+static void run_multithread_throughput(MtMode mode) {
   using namespace std::chrono_literals;
+  using namespace fmt::literals;
   constexpr int kThreads = 4;
   constexpr int kPerThread = 250'000;
   constexpr uint64_t kTotal = static_cast<uint64_t>(kThreads) * kPerThread;
@@ -119,7 +159,7 @@ static void run_multithread_throughput(bool use_cpp20_api) {
     .filename = path,
     .truncate = true,
     .level = fmtlog::Level::Info,
-    .header_pattern = "{YmdHMSe} {s:<16} {l}[{t:<6}] ",
+    .header_pattern = "{HMSf} {s:<16} {l}[{t:<6}] ",
     .flush_buf_size = 64 * 1024,
     .poll_interval = 1ns,
     .auto_start = true,
@@ -132,20 +172,25 @@ static void run_multithread_throughput(bool use_cpp20_api) {
   thrs.reserve(kThreads);
 
   for (int tid = 0; tid < kThreads; ++tid) {
-    thrs.emplace_back([tid, &ready, use_cpp20_api]() {
+    thrs.emplace_back([tid, &ready, mode]() {
       fmtlog::set_thread_name(fmt::format("t{}", tid).c_str());
       ready.fetch_add(1, std::memory_order_release);
       while (ready.load(std::memory_order_acquire) < kThreads) {
         std::this_thread::yield();
       }
-      if (use_cpp20_api) {
+      if (mode == MtMode::Macro) {
+        for (int i = 0; i < kPerThread; ++i) {
+          logi("mt bench thread={}, seq={}", tid, i);
+        }
+      }
+      else if (mode == MtMode::Cpp20Runtime) {
         for (int i = 0; i < kPerThread; ++i) {
           fmtlog::info("mt bench thread={}, seq={}", tid, i);
         }
       }
       else {
         for (int i = 0; i < kPerThread; ++i) {
-          logi("mt bench thread={}, seq={}", tid, i);
+          fmtlog::info("mt bench thread={}, seq={}"_cf, tid, i);
         }
       }
     });
@@ -168,10 +213,11 @@ static void run_multithread_throughput(bool use_cpp20_api) {
   uint64_t dropped = after.dropped - before.dropped;
   uint64_t bytes = g_cb_bytes.load(std::memory_order_relaxed);
 
-  fmt::print("MT {} (4x250k): logged={} dropped={} elapsed={:.3f}s throughput={:.2f} M msg/s, "
+  const char* label = (mode == MtMode::Macro) ? "Macro"
+                      : (mode == MtMode::Cpp20Runtime ? "C++20" : "C++20 _cf");
+  fmt::print("MT {:<10} (4x250k): logged={} dropped={} elapsed={:.3f}s throughput={:.2f} M msg/s, "
              "{:.1f} MB/s\n",
-             use_cpp20_api ? "C++20" : "Macro", logged, dropped, sec,
-             (static_cast<double>(logged) / 1e6) / sec,
+             label, logged, dropped, sec, (static_cast<double>(logged) / 1e6) / sec,
              (static_cast<double>(bytes) / (1000.0 * 1000.0)) / sec);
 
   if (logged != kTotal || dropped != 0 || after.write_errors != 0) {
@@ -186,11 +232,12 @@ static void run_multithread_throughput(bool use_cpp20_api) {
 
 int main() {
 #ifdef FMTLOG_BENCH_MT_ONLY
-  run_multithread_throughput(false);
-  run_multithread_throughput(true);
-  // Second pass with warmed CPU/cache/file path
-  run_multithread_throughput(false);
-  run_multithread_throughput(true);
+  run_multithread_throughput(MtMode::Macro);
+  run_multithread_throughput(MtMode::Cpp20Runtime);
+  run_multithread_throughput(MtMode::Cpp20Compiled);
+  run_multithread_throughput(MtMode::Macro);
+  run_multithread_throughput(MtMode::Cpp20Runtime);
+  run_multithread_throughput(MtMode::Cpp20Compiled);
 #else
   run_single_thread_benchmarks();
 #endif

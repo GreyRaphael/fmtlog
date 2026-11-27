@@ -41,6 +41,27 @@ struct OnceFormatWithLocation
     : fmt(s), loc(l) {}
 };
 
+#if FMTLOG_ENABLE_COMPILE
+template <typename S>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+struct CompiledWithLocation
+{
+  using StringType = std::remove_cvref_t<S>;
+  std::source_location loc;
+
+  consteval CompiledWithLocation(const S&,
+                                 std::source_location l = std::source_location::current()) noexcept
+    : loc(l) {}
+};
+
+template <typename S>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+consteval CompiledWithLocation<std::remove_cvref_t<S>> compile(
+  const S& s, std::source_location l = std::source_location::current()) noexcept {
+  return CompiledWithLocation<std::remove_cvref_t<S>>(s, l);
+}
+#endif
+
 inline void init(const Config& cfg = {}) {
   if (auto* eng = detail::Engine::try_instance()) {
     eng->apply_config(cfg);
@@ -206,6 +227,41 @@ FMTLOG_ALWAYS_INLINE uint32_t get_or_resolve_site_id(Engine& eng, const std::sou
   return id;
 }
 
+#if FMTLOG_ENABLE_COMPILE
+template <typename CompiledStr, typename... Args>
+FMTLOG_ALWAYS_INLINE uint32_t get_or_resolve_compiled_site_id(Engine& eng,
+                                                             const std::source_location& loc,
+                                                             Level lv, const Args&... args) {
+  const char* file = loc.file_name();
+  constexpr fmt::string_view sv = static_cast<fmt::string_view>(CompiledStr());
+  const char* fmt_ptr = sv.data();
+  uint32_t line = loc.line();
+  auto lv_u8 = static_cast<uint8_t>(lv);
+
+  auto h = reinterpret_cast<std::uintptr_t>(fmt_ptr) ^
+           (reinterpret_cast<std::uintptr_t>(file) >> 3) ^
+           (static_cast<std::uintptr_t>(line) * 0x9e3779b97f4a7c15ULL) ^
+           static_cast<std::uintptr_t>(lv_u8);
+  h ^= (h >> 16);
+  auto& slot = g_tls_call_site_cache[h & (kTlsCallSiteCacheSize - 1)];
+  if (slot.file == file && slot.line == line && slot.fmt_ptr == fmt_ptr && slot.level == lv_u8 &&
+      slot.log_id != 0) [[likely]] {
+    return slot.log_id;
+  }
+
+  uint32_t id = 0;
+  if constexpr (has_named_args<Args...>()) {
+    id = eng.resolve_call_site_id(format_to_buffer<Args...>, loc, lv, sv, args...);
+  }
+  else {
+    id = eng.resolve_call_site_id(format_to_buffer_compiled<CompiledStr, Args...>, loc, lv, sv,
+                                  args...);
+  }
+  slot = TlsCallSiteSlot{file, fmt_ptr, line, id, lv_u8};
+  return id;
+}
+#endif
+
 } // namespace detail
 
 template <typename... Args>
@@ -253,6 +309,83 @@ FMTLOG_ALWAYS_INLINE void error(FormatWithLocation<std::type_identity_t<Args>...
                                 Args&&... args) noexcept {
   log(Level::Error, fmt_loc, std::forward<Args>(args)...);
 }
+
+#if FMTLOG_ENABLE_COMPILE
+template <typename S, typename... Args>
+FMTLOG_ALWAYS_INLINE void log(Level lv, CompiledWithLocation<S> fmt_loc, Args&&... args) noexcept {
+  if (!check_level(lv)) {
+    return;
+  }
+  auto* eng = detail::Engine::fast_instance();
+  if (eng == nullptr) [[unlikely]] {
+    return;
+  }
+  uint32_t id = 0;
+  try {
+    id = detail::get_or_resolve_compiled_site_id<S, Args...>(*eng, fmt_loc.loc, lv, args...);
+  }
+  catch (...) {
+    return;
+  }
+  int64_t tsc = detail::TSCNS::rdtsc();
+  eng->log(id, tsc, lv, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+FMTLOG_ALWAYS_INLINE void log(Level lv, const S& compiled_fmt, Args&&... args) noexcept {
+  if (!check_level(lv)) {
+    return;
+  }
+  static std::atomic<uint32_t> site_id{0};
+  detail::Engine::log_macro_compiled(site_id, std::source_location{}, lv, compiled_fmt,
+                                     std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+FMTLOG_ALWAYS_INLINE void debug(CompiledWithLocation<S> fmt_loc, Args&&... args) noexcept {
+  log(Level::Debug, fmt_loc, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+FMTLOG_ALWAYS_INLINE void info(CompiledWithLocation<S> fmt_loc, Args&&... args) noexcept {
+  log(Level::Info, fmt_loc, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+FMTLOG_ALWAYS_INLINE void warn(CompiledWithLocation<S> fmt_loc, Args&&... args) noexcept {
+  log(Level::Warn, fmt_loc, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+FMTLOG_ALWAYS_INLINE void error(CompiledWithLocation<S> fmt_loc, Args&&... args) noexcept {
+  log(Level::Error, fmt_loc, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+FMTLOG_ALWAYS_INLINE void debug(const S& compiled_fmt, Args&&... args) noexcept {
+  log(Level::Debug, compiled_fmt, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+FMTLOG_ALWAYS_INLINE void info(const S& compiled_fmt, Args&&... args) noexcept {
+  log(Level::Info, compiled_fmt, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+FMTLOG_ALWAYS_INLINE void warn(const S& compiled_fmt, Args&&... args) noexcept {
+  log(Level::Warn, compiled_fmt, std::forward<Args>(args)...);
+}
+
+template <typename S, typename... Args>
+  requires fmt::is_compiled_string<std::remove_cvref_t<S>>::value
+FMTLOG_ALWAYS_INLINE void error(const S& compiled_fmt, Args&&... args) noexcept {
+  log(Level::Error, compiled_fmt, std::forward<Args>(args)...);
+}
+#endif
 
 template <typename... Args>
 inline void log_once(Level lv, OnceFormatWithLocation<std::type_identity_t<Args>...> fmt_loc,
