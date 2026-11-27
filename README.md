@@ -101,6 +101,42 @@ target_link_libraries(your_app PRIVATE fmtlog::fmtlog)
 g++ -std=c++20 -O3 -Iinclude -Ifmt/include your_app.cc -pthread -o your_app
 ```
 
+### 拷贝头文件到第三方项目（`third_party/`）集成
+
+若希望直接将本库头文件拷贝至业务项目的 `third_party/` 目录免子模块集成，推荐目录结构如下：
+
+```text
+your_project/
+├── include/
+├── src/
+└── third_party/
+    ├── fmtlog/             # 复制自本仓库 include/fmtlog/
+    │   ├── detail/
+    │   └── fmtlog.hpp ...
+    └── fmt/                # 复制自 fmt 12.2.1 include/fmt/
+        ├── base.h
+        ├── compile.h
+        ├── format.h
+        ├── format-inl.h
+        └── ...
+```
+
+**使用注意（3 条必看）**：
+1. **头文件搜索路径必须包含 `third_party`**（因为内部统一以 `#include "fmtlog/..."` 与 `#include <fmt/format.h>` 引入）：
+   * **CMake**：
+     ```cmake
+     find_package(Threads REQUIRED)
+     target_include_directories(your_app PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
+     target_compile_features(your_app PRIVATE cxx_std_20)
+     target_link_libraries(your_app PRIVATE Threads::Threads)
+     ```
+   * **命令行直编**：
+     ```bash
+     g++ -std=c++20 -O3 -Iinclude -Ithird_party src/main.cc -pthread -o your_app
+     ```
+2. **业务代码直接包含入口头 `#include "fmtlog/fmtlog.hpp"`**：切勿在未配置 `-Ithird_party` 时直接 `#include "third_party/fmtlog/fmtlog.hpp"`，否则内部头文件与 `<fmt/...>` 会找不到路径。
+3. **`third_party/fmt/` 完整性**：header-only 默认模式需要 `base.h`、`format.h`、`format-inl.h` 与 `compile.h`；若仅拷贝了基础头未包含 `compile.h`，编译前定义 `-DFMTLOG_DISABLE_COMPILE` 即可正常使用。
+
 ---
 
 ## 格式化与进阶用法
@@ -194,20 +230,28 @@ fmtlog::Stats st = fmtlog::stats();
 
 ## 性能基准
 
-在 Linux x86-64（Intel Xeon Gold 6242R @ 3.10GHz）、GCC 11.2.1 `-O3` 下实测结果（[bench/bench.cc](bench/bench.cc)）：
+在 Linux x86-64（Intel Xeon Gold 6242R @ 3.10GHz）、GCC 11.2.1 `-O3` 下，对 **原版 (`308b231` + fmt 11.1.3)**、**重构初版 (`e04db7e` + fmt 12.2.1)** 与 **当前优化版 (`HEAD` + fmt 12.2.1 `FMT_COMPILE`)** 进行同口径三方 A/B 实测（源码见 [bench/bench.cc](bench/bench.cc)）：
 
-| 场景 | 原版 (`308b231`) | 当前优化版 (`HEAD`) | 提升 |
-| :--- | :---: | :---: | :---: |
-| Macro (`logi`): `staticString` | 6.83 ns | **6.72 ns** | 持平微优 |
-| Macro (`logi`): `singleInteger` | 6.77 ns | **6.77 ns** | 持平 |
-| Macro (`logi`): `stringAndInt` | 9.56 ns | **9.53 ns** | 持平 |
-| Macro (`logio`): `logOnce` | 70.49 ns | **19.04 ns** | **快 3.70x** |
-| C++20 `_cf` 零宏: `singleInteger` | — | **6.74 ns** | 与宏持平 |
-| C++20 `_cf` 零宏: `stringAndInt` | — | **9.32 ns** | 零宏最快 |
-| **单线程纯后端格式化** (`/dev/null`) | 2.48 M msg/s | **6.35 M msg/s** | **2.56x** |
-| **4 线程并发全落盘 + 回调** (`FMTLOG_BLOCK=1`, 100万条) | 1.73 M msg/s | **4.18–4.75 M msg/s** (311–354 MB/s) | **2.4x–2.7x** |
+| 场景 | 原版 (`308b231`) | 重构初版 (`e04db7e`) | 当前优化版 (`HEAD`) | 对比原版 |
+| :--- | :---: | :---: | :---: | :---: |
+| 前端延迟 `staticString` (`logi`) | 6.83 ns | 7.13 ns | **6.72 ns** | 持平微优 |
+| 前端延迟 `singleInteger` (`logi`) | 6.77 ns | 7.39 ns | **6.77 ns** | 持平 |
+| 前端延迟 `singleDouble` (`logi`) | 6.70 ns | 7.18 ns | **7.10 ns** | 基本持平 |
+| 前端延迟 `stringAndInt` (`logi`) | 9.56 ns | 9.97 ns | **9.53 ns** | 持平微优 |
+| 前端延迟 `logOnce` (`logio`) | 70.49 ns | 66.84 ns | **19.04 ns** | **快 3.70x** |
+| 零宏 `_cf` 前端 (`singleInteger`) | — | — | **6.74 ns** | 与宏持平 |
+| 零宏 `_cf` 前端 (`stringAndInt`) | — | — | **9.32 ns** | **零宏最快** |
+| **单线程纯后端格式化** (`/dev/null`) | 2.48 M msg/s | 2.01 M msg/s | **6.35 M msg/s** | **2.56x**（较 `e04db7e` **3.16x**） |
+| **4 线程全落盘 + 回调** (`FMTLOG_BLOCK=1`, 100万条) | 1.73 M msg/s (129.1 MB/s) | 1.88 M msg/s (144.0 MB/s) | **4.18–4.75 M msg/s** (311–354 MB/s) | **2.4x–2.7x** |
 
-> 以上多线程吞吐在同批 `fmtlog_mt_bench` 测试下 `dropped = 0`、`write_errors = 0`；实际跨 NUMA 线程调度下存在一定波动。
+> 注：以上 `4.18–4.75 M msg/s` 测自内置 `fmtlog_mt_bench` 同批测试（`dropped = 0`、`write_errors = 0`）；在双路 80 核 NUMA 机器上线程跨节点冷调度时，`MT Macro` 独立首跑中位数为 `1.85 M msg/s`、`MT C++20` 为 `2.50 M msg/s`、`MT C++20 _cf` 为 `4.75 M msg/s`。
+
+### 选型与调优 Tips
+
+* **日常业务首选零宏接口**：`fmtlog::info("...", args...)`（~8.5–13 ns 前端，自动捕获 `source_location` 与编译期校验）。
+* **热点路径或追求极高后端吞吐**：优先使用 `logi("...", args...)` / `FMTLOG_INFO(...)` 或零宏 `fmtlog::info("..."_cf, args...)`（前端 ~6.7 ns，后端走 `FMT_COMPILE` 直出，吞吐可达 ~4.2–6.3M msg/s）。
+* **严格零丢日志场景**：开启 `-DFMTLOG_BLOCK=1`，并配合 `fmtlog::set_flush_buf_size(64 * 1024)` 增大写盘合并窗口。
+* **控制大型项目编译耗时 / 二进制体积**：使用 `-DFMTLOG_DISABLE_COMPILE` 或 `-DFMTLOG_USE_HEADER_ONLY_FMT=OFF`。
 
 ---
 
