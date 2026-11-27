@@ -11,3 +11,7 @@ endfunction()
 add_executable(smoke_test smoke_test.cc)
 fmtlog_configure_test_target(smoke_test)
 add_test(NAME smoke_test COMMAND smoke_test)
+
+add_executable(clock_queue_test clock_queue_test.cc)
+fmtlog_configure_test_target(clock_queue_test)
+add_test(NAME clock_queue_test COMMAND clock_queue_test)
