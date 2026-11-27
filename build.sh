@@ -1,7 +1,8 @@
-BUILD_DIR=${BUILD_DIR:-.build}
+#!/usr/bin/env bash
+set -euo pipefail
 
-mkdir -p "$BUILD_DIR" \
-  && cd "$BUILD_DIR" \
-  && cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ..\
-  && cmake --build . -j \
-  && cmake --install . --prefix .
+BUILD_DIR="${BUILD_DIR:-.build}"
+
+cmake -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build "$BUILD_DIR" -j
+ctest --test-dir "$BUILD_DIR" --output-on-failure

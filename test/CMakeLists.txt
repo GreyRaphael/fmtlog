@@ -27,3 +27,15 @@ add_test(NAME api_test COMMAND api_test)
 add_executable(multithread_test multithread_test.cc)
 fmtlog_configure_test_target(multithread_test)
 add_test(NAME multithread_test COMMAND multithread_test)
+
+add_executable(edge_cases_test edge_cases_test.cc odr_helper.cc)
+fmtlog_configure_test_target(edge_cases_test)
+add_test(NAME edge_cases_test COMMAND edge_cases_test)
+
+add_executable(block_oversize_test block_oversize_test.cc)
+fmtlog_configure_test_target(block_oversize_test)
+add_test(NAME block_oversize_test COMMAND block_oversize_test)
+
+add_executable(no_short_macros_test no_short_macros_test.cc)
+fmtlog_configure_test_target(no_short_macros_test)
+add_test(NAME no_short_macros_test COMMAND no_short_macros_test)
