@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC Release (header-only)
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Release
+            header_only: "ON"
+          - name: Linux Clang Release (header-only)
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            build_type: Release
+            header_only: "ON"
+          - name: Linux GCC Debug (compiled fmt)
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Debug
+            header_only: "OFF"
+          - name: macOS AppleClang Release
+            os: macos-latest
+            cc: clang
+            cxx: clang++
+            build_type: Release
+            header_only: "ON"
+          - name: Windows MSVC Release
+            os: windows-latest
+            cc: ""
+            cxx: ""
+            build_type: Release
+            header_only: "ON"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.cc }}" ]; then
+            export CC="${{ matrix.cc }}"
+            export CXX="${{ matrix.cxx }}"
+          fi
+          cmake -S . -B .build \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DFMTLOG_USE_HEADER_ONLY_FMT=${{ matrix.header_only }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build .build --config ${{ matrix.build_type }} -j 4
+
+      - name: Run CTest
+        shell: bash
+        run: ctest --test-dir .build -C ${{ matrix.build_type }} --output-on-failure
+
+      - name: Run Examples
+        shell: bash
+        run: |
+          examples=(
+            01_quickstart
+            02_formatting_and_types
+            03_multithread_and_polling
+            04_callbacks_and_monitoring
+            05_header_pattern
+            06_log_rotation
+          )
+          for ex in "${examples[@]}"; do
+            if [ -f ".build/example/${ex}" ]; then
+              ".build/example/${ex}" > /dev/null
+            elif [ -f ".build/example/${{ matrix.build_type }}/${ex}.exe" ]; then
+              ".build/example/${{ matrix.build_type }}/${ex}.exe" > /dev/null
+            else
+              ".build/example/${{ matrix.build_type }}/${ex}" > /dev/null
+            fi
+          done
+
+      - name: Standalone Compile Check (without CMake / disable FMT_COMPILE)
+        if: matrix.os == 'ubuntu-latest' && matrix.cxx == 'g++' && matrix.header_only == 'ON'
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -DFMTLOG_DISABLE_COMPILE \
+            -Iinclude -Ifmt/include example/02_formatting_and_types.cc -pthread -o /tmp/standalone_test
+          /tmp/standalone_test > /dev/null

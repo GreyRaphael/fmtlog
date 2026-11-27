@@ -71,15 +71,16 @@ int main() {
 
 ## 场景示例（`example/`）
 
-仓库在 [example/](example/) 目录提供了 5 个可直接编译运行的场景示例（默认随顶层构建一起生成）：
+仓库在 [example/](example/) 目录提供了 6 个可直接编译运行的场景示例（默认随顶层构建一起生成）：
 
 | 示例 | 涵盖场景 |
 | :--- | :--- |
 | [01_quickstart.cc](example/01_quickstart.cc) | 基础配置初始化、零宏 API 与宏 API 输出到控制台、刷盘统计与退出 |
 | [02_formatting_and_types.cc](example/02_formatting_and_types.cc) | 命名参数、`<fmt/ranges.h>` 容器、自定义 `fmt::formatter`、延迟指针/智能指针与空指针安全、含 `\0` 二进制串、`_cf` / `compile()` |
-| [03_multithread_and_polling.cc](example/03_multithread_and_polling.cc) | 后台 `std::jthread` 自动轮询、自定义 Header Pattern（含 `{fn}`）、多线程命名、频率限流 `log_limit`/`logil` 与单次日志 |
-| [04_callbacks_and_monitoring.cc](example/04_callbacks_and_monitoring.cc) | 实时告警回调 `RecordView`、队列满回调监控、运行时切换文件与动态调级、`stats()` 状态观测 |
+| [03_multithread_and_polling.cc](example/03_multithread_and_polling.cc) | 后台自动轮询、自定义 Header Pattern（含 `{fn}`）、多线程命名、频率限流 `log_limit`/`logil` 与单次日志 |
+| [04_callbacks_and_monitoring.cc](example/04_callbacks_and_monitoring.cc) | 带状态上下文的 `LogCallback`（无全局变量对接 Prometheus 指标收集器）、队列满监控、运行期切文件与动态调级 |
 | [05_header_pattern.cc](example/05_header_pattern.cc) | 通过 `set_header_pattern()` 动态切换多种日志头格式（默认 / 微秒+函数名 / 星期月份 / 纳秒+全路径 / 结构化键值 / 纯消息体） |
+| [06_log_rotation.cc](example/06_log_rotation.cc) | 自动日志轮转：`RotateMode::Size`（按大小与保留份数）、`RotateMode::Daily`（按天后缀）与 `RotateMode::SizeAndDaily` 混合模式 |
 
 运行方式：
 
@@ -90,6 +91,7 @@ int main() {
 ./.build/example/03_multithread_and_polling
 ./.build/example/04_callbacks_and_monitoring
 ./.build/example/05_header_pattern
+./.build/example/06_log_rotation
 ```
 
 ---
@@ -98,7 +100,7 @@ int main() {
 
 ### 要求
 
-* **C++20 编译器**：GCC >= 11 / Clang >= 14 / MSVC 2022+（支持 `std::source_location`、`std::jthread`、`std::atomic_ref`、`consteval`、`concepts`）
+* **C++20 编译器**：GCC >= 11 / Clang >= 14 / Apple Clang（Xcode 14+）/ MSVC 2022+（支持 Linux / macOS / Windows）
 * **CMake >= 3.16**
 
 ### 本地构建与测试
@@ -114,7 +116,7 @@ cd fmtlog
 | 选项 | 默认值 | 说明 |
 | :--- | :---: | :--- |
 | `FMTLOG_BUILD_TESTS` | 顶层构建 `ON` | 构建 `test/` 中的 5 组 CTest 单元测试 |
-| `FMTLOG_BUILD_EXAMPLES` | 顶层构建 `ON` | 构建 `example/` 中的 5 个场景示例 |
+| `FMTLOG_BUILD_EXAMPLES` | 顶层构建 `ON` | 构建 `example/` 中的 6 个场景示例 |
 | `FMTLOG_BUILD_BENCH` | 顶层构建 `ON` | 构建 `bench/` 性能基准测试程序 |
 | `FMTLOG_USE_HEADER_ONLY_FMT` | `ON` | 默认 header-only `{fmt}`；设为 `OFF` 改用编译版 `fmt::fmt` |
 | `FMTLOG_USE_EXTERNAL_FMT` | `OFF` | 设为 `ON` 时通过 `find_package(fmt 12.2.1)` 查找外部安装包 |
@@ -231,19 +233,49 @@ struct fmt::formatter<Color> : formatter<string_view> {
 
 ---
 
-## 回调与可观测性
+## 回调、日志轮转与可观测性
+
+### 带状态上下文的回调（接入 Prometheus 等系统）
+
+通过 `Config::callback_user_data` 或 `fmtlog::set_callback(cb, min_level, user_data)` 可将自定义收集器/对象指针直接传给回调（零全局状态）：
 
 ```cpp
-fmtlog::set_callback([](const fmtlog::RecordView& rec) {
+struct PromMetrics { /* atomic counters ... */ };
+
+static void on_log(const fmtlog::RecordView& rec, void* user_data) {
+  auto* prom = static_cast<PromMetrics*>(user_data);
   // rec.timestamp_ns, rec.level, rec.location, rec.base_pos, rec.function,
   // rec.thread_name, rec.message, rec.body_pos, rec.file_pos
-}, fmtlog::Level::Warn);
+}
+
+PromMetrics metrics;
+fmtlog::set_callback(on_log, fmtlog::Level::Info, &metrics);
 
 fmtlog::Stats st = fmtlog::stats();
 // st.logged       已成功格式化处理的日志条数
 // st.dropped      因队列满或超大消息丢弃的条数
-// st.write_errors 文件写入或刷新失败次数
+// st.write_errors 文件写入、刷新或轮转失败次数
 ```
+
+### 自动日志轮转（按大小 / 按天 / 混合）
+
+通过 `Config::rotate`、`fmtlog::set_log_file(..., rotate)` 或 `fmtlog::set_rotate(...)` 开启自动轮转：
+
+```cpp
+fmtlog::init({
+  .filename = "logs/app.log",
+  .level = fmtlog::Level::Info,
+  .rotate = {
+    .mode = fmtlog::RotateMode::SizeAndDaily, // 支持 None / Size / Daily / SizeAndDaily
+    .max_file_size = 100ULL * 1024 * 1024,    // Size / SizeAndDaily 单文件上限
+    .max_files = 14,                          // 保留的历史归档数量（0 = 不限制）
+  },
+});
+```
+
+* **`RotateMode::Size`**：写入 `app.log`，达到上限后自动滚动为 `app.1.log`、`app.2.log` …。
+* **`RotateMode::Daily`**：按本地日历自动写入 `app.YYYY-MM-DD.log`，跨零点自动切分新文件。
+* **`RotateMode::SizeAndDaily`**：每天独立使用 `app.YYYY-MM-DD.log`，同日超大小时切分为 `app.YYYY-MM-DD.1.log` …。
 
 ---
 
@@ -308,7 +340,8 @@ fmtlog/
 │       ├── registry.hpp        # 日志站点注册表、TLS 调用点缓存与限流分块表
 │       ├── sink.hpp            # 二进制模式 FILE* 写入器与刷盘策略
 │       └── engine.hpp          # Construct-on-First-Use 核心引擎、最小堆归并、jthread 轮询
-├── example/                    # 5 个可运行的多场景使用示例
-├── test/                       # 5 组核心 CTest 回归测试（队列/时钟/编解码/API/并发/配置宏）
-└── bench/                      # 延迟与多线程吞吐性能基准测试
+├── example/                    # 6 个可运行的多场景使用示例
+├── test/                       # 5 组核心 CTest 回归测试（队列/时钟/编解码/轮转/API/并发/配置宏）
+├── bench/                      # 延迟与多线程吞吐性能基准测试
+└── .github/workflows/          # GitHub Actions 跨平台 CI（Linux/macOS/Windows）与 Tag 自动 Release
 ```
