@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+void odr_helper_log(int v);
+
 struct CapturedRecord
 {
   fmtlog::Level level;
@@ -131,6 +133,49 @@ int main() {
   long fsize = std::ftell(fp);
   std::fclose(fp);
   CHECK(static_cast<std::size_t>(fsize) == recs.back().file_pos + recs.back().full_msg.size() + 1);
+
+  // Multi-TU ODR check
+  std::size_t before_recs = recs.size();
+  auto before_st = fmtlog::stats();
+  odr_helper_log(10);
+  fmtlog::info("main tu");
+  fmtlog::flush();
+  CHECK(recs.size() - before_recs == 3);
+  CHECK(recs[before_recs].body == "odr cpp20 10");
+  CHECK(recs[before_recs + 1].body == "odr macro 11");
+  CHECK(recs[before_recs + 2].body == "main tu");
+  CHECK(fmtlog::stats().logged - before_st.logged == 3);
+
+  // Non-blocking overflow with null queue_full callback
+  fmtlog::set_callback(nullptr);
+  fmtlog::set_queue_full_callback(nullptr, nullptr);
+  before_st = fmtlog::stats();
+  std::string big(1000, 'X');
+  for (int i = 0; i < 2000; ++i) {
+    fmtlog::info("overflow {}", big);
+  }
+  fmtlog::flush();
+  CHECK(fmtlog::stats().dropped > before_st.dropped);
+
+  // Shutdown -> ignored log -> clean re-init lifecycle
+  fmtlog::shutdown();
+  fmtlog::info("should be ignored after shutdown");
+  fmtlog::flush();
+
+  before_recs = recs.size();
+  fmtlog::init({
+    .filename = log_path,
+    .truncate = true,
+    .level = fmtlog::Level::Info,
+    .callback = on_record,
+    .callback_min_level = fmtlog::Level::Info,
+  });
+  fmtlog::info("after re-init");
+  fmtlog::flush();
+  CHECK(recs.size() - before_recs == 1);
+  CHECK(recs.back().body == "after re-init");
+
+  fmtlog::shutdown();
   std::remove(log_path);
 
   std::printf("api_test passed\n");

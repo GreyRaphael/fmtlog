@@ -69,6 +69,29 @@ int main() {
 
 ---
 
+## 场景示例（`example/`）
+
+仓库在 [example/](example/) 目录提供了 4 个可直接编译运行的场景示例（默认随顶层构建一起生成）：
+
+| 示例 | 涵盖场景 |
+| :--- | :--- |
+| [01_quickstart.cc](example/01_quickstart.cc) | 基础配置初始化、零宏 API 与宏 API 输出到控制台、刷盘统计与退出 |
+| [02_formatting_and_types.cc](example/02_formatting_and_types.cc) | 命名参数、`<fmt/ranges.h>` 容器、自定义 `fmt::formatter`、延迟指针/智能指针与空指针安全、含 `\0` 二进制串、`_cf` / `compile()` |
+| [03_multithread_and_polling.cc](example/03_multithread_and_polling.cc) | 后台 `std::jthread` 自动轮询、自定义 Header Pattern（含 `{fn}`）、多线程命名、频率限流 `log_limit`/`logil` 与单次日志 |
+| [04_callbacks_and_monitoring.cc](example/04_callbacks_and_monitoring.cc) | 实时告警回调 `RecordView`、队列满回调监控、运行时切换文件与动态调级、`stats()` 状态观测 |
+
+运行方式：
+
+```bash
+./build.sh
+./.build/example/01_quickstart
+./.build/example/02_formatting_and_types
+./.build/example/03_multithread_and_polling
+./.build/example/04_callbacks_and_monitoring
+```
+
+---
+
 ## 构建与集成
 
 ### 要求
@@ -84,6 +107,16 @@ cd fmtlog
 ./build.sh
 ```
 
+常用 CMake 选项：
+
+| 选项 | 默认值 | 说明 |
+| :--- | :---: | :--- |
+| `FMTLOG_BUILD_TESTS` | 顶层构建 `ON` | 构建 `test/` 中的 5 组 CTest 单元测试 |
+| `FMTLOG_BUILD_EXAMPLES` | 顶层构建 `ON` | 构建 `example/` 中的 4 个场景示例 |
+| `FMTLOG_BUILD_BENCH` | 顶层构建 `ON` | 构建 `bench/` 性能基准测试程序 |
+| `FMTLOG_USE_HEADER_ONLY_FMT` | `ON` | 默认 header-only `{fmt}`；设为 `OFF` 改用编译版 `fmt::fmt` |
+| `FMTLOG_USE_EXTERNAL_FMT` | `OFF` | 设为 `ON` 时通过 `find_package(fmt 12.2.1)` 查找外部安装包 |
+
 ### CMake `add_subdirectory` / `FetchContent` 集成
 
 ```cmake
@@ -91,7 +124,7 @@ add_subdirectory(fmtlog)
 target_link_libraries(your_app PRIVATE fmtlog::fmtlog)
 ```
 
-若系统已预装 `{fmt} >= 12.2.1`，可通过 `-DFMTLOG_USE_EXTERNAL_FMT=ON` 复用外部包；若希望以编译库方式链接 `fmt::fmt` 以缩短大型工程编译时间，可配置 `-DFMTLOG_USE_HEADER_ONLY_FMT=OFF`。
+默认按 header-only `{fmt}` 链接（`fmt` 子目录以 `EXCLUDE_FROM_ALL` 挂载，不会额外编译 `libfmt.a`）。如需复用系统 `{fmt}` 或切换编译链接模式，可开启 `-DFMTLOG_USE_EXTERNAL_FMT=ON` 或 `-DFMTLOG_USE_HEADER_ONLY_FMT=OFF`。
 
 ### 零 CMake 直接编译
 
@@ -258,17 +291,22 @@ fmtlog::Stats st = fmtlog::stats();
 ## 目录结构
 
 ```text
-include/fmtlog/
-├── config.hpp              # 全局宏配置、Level/Config/Stats/RecordView 类型定义
-├── api.hpp                 # C++20 零宏日志函数、生命周期与运行配置接口
-├── macros.hpp              # 高性能 __VA_OPT__ 宏接口与可选短宏别名
-├── fmtlog.hpp              # 统一门面头文件（仅聚合上述公开头文件）
-└── detail/
-    ├── clock.hpp           # 原子 Seqlock TSCNS 与线程安全 DateCache
-    ├── spsc_queue.hpp      # std::atomic_ref 无锁变长 SPSC 环形队列
-    ├── codec.hpp           # C++20 Concepts 类型分发与对齐安全编解码引擎
-    ├── pattern.hpp         # 紧凑槽位 HeaderPattern 编译器与格式化器
-    ├── registry.hpp        # 日志站点注册表、TLS 调用点缓存与限流分块表
-    ├── sink.hpp            # 二进制模式 FILE* 写入器与刷盘策略
-    └── engine.hpp          # Construct-on-First-Use 核心引擎、最小堆归并、jthread 轮询
+fmtlog/
+├── CMakeLists.txt              # 精简现代 CMake 配置（INTERFACE 目标 fmtlog::fmtlog）
+├── include/fmtlog/
+│   ├── config.hpp              # 全局宏配置、Level/Config/Stats/RecordView 类型定义
+│   ├── api.hpp                 # C++20 零宏日志函数、生命周期与运行配置接口
+│   ├── macros.hpp              # 高性能 __VA_OPT__ 宏接口与可选短宏别名
+│   ├── fmtlog.hpp              # 统一门面头文件（仅聚合上述公开头文件）
+│   └── detail/
+│       ├── clock.hpp           # 原子 Seqlock TSCNS 与线程安全 DateCache
+│       ├── spsc_queue.hpp      # std::atomic_ref 无锁变长 SPSC 环形队列
+│       ├── codec.hpp           # C++20 Concepts 类型分发与对齐安全编解码引擎
+│       ├── pattern.hpp         # 紧凑槽位 HeaderPattern 编译器与格式化器
+│       ├── registry.hpp        # 日志站点注册表、TLS 调用点缓存与限流分块表
+│       ├── sink.hpp            # 二进制模式 FILE* 写入器与刷盘策略
+│       └── engine.hpp          # Construct-on-First-Use 核心引擎、最小堆归并、jthread 轮询
+├── example/                    # 4 个可运行的多场景使用示例
+├── test/                       # 5 组核心 CTest 回归测试（队列/时钟/编解码/API/并发/配置宏）
+└── bench/                      # 延迟与多线程吞吐性能基准测试
 ```
