@@ -21,7 +21,8 @@ public:
   static constexpr int64_t kNsPerSec = 1'000'000'000LL;
 
 #if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))) ||                                \
-  defined(__i386__) || defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__)
+  defined(__i386__) || defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__) ||        \
+  defined(__arm64__)
   static constexpr bool kHasHardwareTsc = true;
 #else
   static constexpr bool kHasHardwareTsc = false;
@@ -32,7 +33,7 @@ public:
     return static_cast<int64_t>(__rdtsc());
 #elif defined(__i386__) || defined(__x86_64__) || defined(__amd64__)
     return static_cast<int64_t>(__builtin_ia32_rdtsc());
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__arm64__)
     uint64_t cnt = 0;
     asm volatile("mrs %0, cntvct_el0" : "=r"(cnt));
     return static_cast<int64_t>(cnt);
@@ -235,6 +236,20 @@ struct FixedStr
   fmt::string_view view() const noexcept { return {s, N}; }
 };
 
+inline void local_time(std::time_t raw_sec, std::tm& out) noexcept {
+#ifdef _WIN32
+  localtime_s(&out, &raw_sec);
+#else
+  localtime_r(&raw_sec, &out);
+#endif
+}
+
+inline int32_t local_ymd_key(std::time_t raw_sec) noexcept {
+  std::tm tm_info{};
+  local_time(raw_sec, tm_info);
+  return (1900 + tm_info.tm_year) * 10000 + (1 + tm_info.tm_mon) * 100 + tm_info.tm_mday;
+}
+
 // Thread-local/consumer-owned calendar and time formatting cache.
 // Caches at hour granularity based on the record timestamp `ts_ns`, avoiding
 // midnight drift, DST 1-hour shifts, and non-thread-safe std::localtime().
@@ -262,6 +277,7 @@ public:
     FixedStr<2>::format_uint(datetime_ + 14, 2, sec_in_hour / 60ULL);
   }
 
+  int32_t ymd_key() const noexcept { return ymd_key_; }
   fmt::string_view weekday() const noexcept { return {weekday_, 3}; }
   fmt::string_view month_name() const noexcept { return {month_name_, 3}; }
   fmt::string_view short_year() const noexcept { return {datetime_ + 2, 2}; }
@@ -291,21 +307,20 @@ private:
                                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     std::time_t raw_sec = static_cast<std::time_t>(ts_ns / 1'000'000'000LL);
     std::tm tm_info{};
-#ifdef _WIN32
-    localtime_s(&tm_info, &raw_sec);
-#else
-    localtime_r(&raw_sec, &tm_info);
-#endif
+    local_time(raw_sec, tm_info);
     int64_t offset_in_hour = static_cast<int64_t>(tm_info.tm_min) * 60LL + tm_info.tm_sec;
     int64_t hour_start_sec = static_cast<int64_t>(raw_sec) - offset_in_hour;
     hour_start_ns_ = hour_start_sec * 1'000'000'000LL;
-    // Note: in case of DST transition mid-hour (rare 30-min offsets), clamp fast-path at 30 min?
-    // Standard DST shifts occur on hour boundaries, so 3600s is exact in normal timezones.
     hour_end_ns_ = hour_start_ns_ + 3600LL * 1'000'000'000LL;
 
-    FixedStr<4>::format_uint(datetime_ + 0, 4, static_cast<uint64_t>(1900 + tm_info.tm_year));
-    FixedStr<2>::format_uint(datetime_ + 5, 2, static_cast<uint64_t>(1 + tm_info.tm_mon));
-    FixedStr<2>::format_uint(datetime_ + 8, 2, static_cast<uint64_t>(tm_info.tm_mday));
+    int year = 1900 + tm_info.tm_year;
+    int month = 1 + tm_info.tm_mon;
+    int day = tm_info.tm_mday;
+    ymd_key_ = year * 10000 + month * 100 + day;
+
+    FixedStr<4>::format_uint(datetime_ + 0, 4, static_cast<uint64_t>(year));
+    FixedStr<2>::format_uint(datetime_ + 5, 2, static_cast<uint64_t>(month));
+    FixedStr<2>::format_uint(datetime_ + 8, 2, static_cast<uint64_t>(day));
     FixedStr<2>::format_uint(datetime_ + 11, 2, static_cast<uint64_t>(tm_info.tm_hour));
 
     int wday = (tm_info.tm_wday >= 0 && tm_info.tm_wday < 7) ? tm_info.tm_wday : 0;
@@ -317,6 +332,7 @@ private:
   int64_t hour_start_ns_{0};
   int64_t hour_end_ns_{-1};
   int64_t last_sec_ns_{-1'000'000'001LL};
+  int32_t ymd_key_{0};
   char datetime_[29]{};
   char weekday_[3]{'S', 'u', 'n'};
   char month_name_[3]{'J', 'a', 'n'};

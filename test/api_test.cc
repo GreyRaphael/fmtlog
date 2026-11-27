@@ -3,8 +3,10 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 void odr_helper_log(int v);
@@ -20,13 +22,15 @@ struct CapturedRecord
   std::size_t file_pos;
 };
 
-static std::vector<CapturedRecord>& captured() {
-  static std::vector<CapturedRecord> vec;
-  return vec;
-}
+struct CaptureState
+{
+  std::vector<CapturedRecord> recs;
+};
 
-static void on_record(const fmtlog::RecordView& rec) {
-  captured().push_back(CapturedRecord{
+static void on_record(const fmtlog::RecordView& rec, void* user_data) {
+  auto* state = static_cast<CaptureState*>(user_data);
+  CHECK(state != nullptr);
+  state->recs.push_back(CapturedRecord{
     .level = rec.level,
     .location = std::string(rec.location.data(), rec.location.size()),
     .function = std::string(rec.function.data(), rec.function.size()),
@@ -44,9 +48,14 @@ static void helper_function_call() {
 int main() {
   using namespace std::chrono_literals;
   using namespace fmt::literals;
+  namespace fs = std::filesystem;
 
-  const char* log_path = "/tmp/fmtlog_api_test.log";
+  std::string log_path_str = fmtlog_temp_path("fmtlog_api_test.log");
+  const char* log_path = log_path_str.c_str();
   std::remove(log_path);
+
+  // Use local state via callback_user_data (zero global callback state).
+  CaptureState state;
 
   fmtlog::init({
     .filename = log_path,
@@ -57,6 +66,7 @@ int main() {
     .flush_delay = 50ms,
     .callback = on_record,
     .callback_min_level = fmtlog::Level::Debug,
+    .callback_user_data = &state,
   });
 
   fmtlog::set_thread_name("main_t");
@@ -94,11 +104,10 @@ int main() {
 
   fmtlog::flush();
 
-  auto& recs = captured();
+  auto& recs = state.recs;
   CHECK(recs.size() == 14);
   CHECK(recs[0].level == fmtlog::Level::Debug);
   CHECK(recs[0].thread_name == "main_t");
-  // Value copy stayed 10, pointer &val became 77, shared_ptr became 88 before flush
   CHECK(recs[0].body.find("dbg 10 77 ") == 0);
   CHECK(recs[0].body.find(" 88") != std::string::npos);
   CHECK(recs[1].body == "named 1 + 2");
@@ -127,14 +136,11 @@ int main() {
 
   // Verify file size matches last file_pos + last line + '\n'
   fmtlog::close_log_file();
-  std::FILE* fp = std::fopen(log_path, "rb");
-  CHECK(fp != nullptr);
-  std::fseek(fp, 0, SEEK_END);
-  long fsize = std::ftell(fp);
-  std::fclose(fp);
-  CHECK(static_cast<std::size_t>(fsize) == recs.back().file_pos + recs.back().full_msg.size() + 1);
+  CHECK(static_cast<std::size_t>(fs::file_size(log_path)) ==
+        recs.back().file_pos + recs.back().full_msg.size() + 1);
 
-  // Multi-TU ODR check
+  // Re-open with user_data via set_callback & multi-TU ODR check
+  fmtlog::set_callback(on_record, fmtlog::Level::Debug, &state);
   std::size_t before_recs = recs.size();
   auto before_st = fmtlog::stats();
   odr_helper_log(10);
@@ -162,20 +168,53 @@ int main() {
   fmtlog::info("should be ignored after shutdown");
   fmtlog::flush();
 
+  // Regression test for poll_locked() residual buffer flush after sole worker exits,
+  // plus end-to-end size rotation with RotateMode::Size.
+  std::string rot_dir_str = fmtlog_temp_path("fmtlog_api_rot_test");
+  fs::path rot_dir(rot_dir_str);
+  std::error_code ec;
+  fs::remove_all(rot_dir, ec);
+  fs::create_directories(rot_dir, ec);
+  fs::path rot_file = rot_dir / "api_rot.log";
+
   before_recs = recs.size();
   fmtlog::init({
-    .filename = log_path,
+    .filename = rot_file.string().c_str(),
     .truncate = true,
     .level = fmtlog::Level::Info,
+    .flush_buf_size = 64 * 1024,
     .callback = on_record,
     .callback_min_level = fmtlog::Level::Info,
+    .callback_user_data = &state,
+    .rotate = {
+      .mode = fmtlog::RotateMode::Size,
+      .max_file_size = 120,
+      .max_files = 2,
+    },
   });
-  fmtlog::info("after re-init");
-  fmtlog::flush();
-  CHECK(recs.size() - before_recs == 1);
-  CHECK(recs.back().body == "after re-init");
+
+  {
+    std::thread short_worker([]() { fmtlog::info("from exiting worker thread"); });
+    short_worker.join();
+  }
+  // 1st poll: drains worker message into membuf_, leaves it unflushed if < flush_buf_size
+  fmtlog::poll(false);
+  // 2nd poll with force_flush=true after ThreadBuffer was already reclaimed (bg_thread_buffers_.empty())
+  fmtlog::poll(true);
+  CHECK(fs::file_size(rot_file) > 0);
+
+  // Emit enough logs to rotate multiple times end-to-end
+  for (int i = 0; i < 10; ++i) {
+    fmtlog::info("rotation end-to-end record number {:02d} padding_payload_xyz", i);
+    fmtlog::flush();
+  }
+  CHECK(fs::exists(rot_dir / "api_rot.1.log"));
+  CHECK(fs::exists(rot_dir / "api_rot.2.log"));
+  CHECK(!fs::exists(rot_dir / "api_rot.3.log"));
+  CHECK(recs.size() - before_recs == 11);
 
   fmtlog::shutdown();
+  fs::remove_all(rot_dir, ec);
   std::remove(log_path);
 
   std::printf("api_test passed\n");

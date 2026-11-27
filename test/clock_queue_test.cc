@@ -41,7 +41,7 @@ static void test_queue_wrap_and_concurrency() {
   constexpr uint32_t kTotalMsgs = 200'000;
   std::atomic<bool> start{false};
 
-  std::jthread producer([&]() {
+  std::thread producer([&]() {
     while (!start.load(std::memory_order_acquire)) {}
     for (uint32_t i = 0; i < kTotalMsgs; ++i) {
       uint32_t payload_sz = static_cast<uint32_t>(sizeof(uint32_t) + (i % 97));

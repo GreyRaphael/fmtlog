@@ -105,8 +105,13 @@ inline void set_thread_name(const char* name) noexcept {
   if (auto* eng = detail::Engine::try_instance()) eng->set_thread_name(name);
 }
 
-inline void set_log_file(const char* filename, bool truncate = false) {
-  if (auto* eng = detail::Engine::try_instance()) eng->set_log_file(filename, truncate);
+inline void set_log_file(const char* filename, bool truncate = false,
+                         const RotateConfig& rotate = {}) {
+  if (auto* eng = detail::Engine::try_instance()) eng->set_log_file(filename, truncate, rotate);
+}
+
+inline void set_rotate(const RotateConfig& rotate) {
+  if (auto* eng = detail::Engine::try_instance()) eng->set_rotate(rotate);
 }
 
 inline void set_log_file(std::FILE* fp, bool manage = false) {
@@ -136,8 +141,9 @@ inline void flush_on(Level lv) noexcept {
   if (auto* eng = detail::Engine::try_instance()) eng->flush_on(lv);
 }
 
-inline void set_callback(LogCallback cb, Level min_level = Level::Info) noexcept {
-  if (auto* eng = detail::Engine::try_instance()) eng->set_callback(cb, min_level);
+inline void set_callback(LogCallback cb, Level min_level = Level::Info,
+                         void* user_data = nullptr) noexcept {
+  if (auto* eng = detail::Engine::try_instance()) eng->set_callback(cb, min_level, user_data);
 }
 
 inline void set_queue_full_callback(QueueFullCallback cb, void* user_data = nullptr) noexcept {

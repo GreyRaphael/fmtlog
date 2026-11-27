@@ -7,10 +7,38 @@
 
 namespace fmtlog::detail {
 
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+FMTLOG_ALWAYS_INLINE void atomic_store_u32_release(uint32_t& dst, uint32_t val) noexcept {
+  std::atomic_ref<uint32_t>(dst).store(val, std::memory_order_release);
+}
+FMTLOG_ALWAYS_INLINE void atomic_store_u32_relaxed(uint32_t& dst, uint32_t val) noexcept {
+  std::atomic_ref<uint32_t>(dst).store(val, std::memory_order_relaxed);
+}
+FMTLOG_ALWAYS_INLINE uint32_t atomic_load_u32_acquire(const uint32_t& src) noexcept {
+  return std::atomic_ref<const uint32_t>(src).load(std::memory_order_acquire);
+}
+FMTLOG_ALWAYS_INLINE uint32_t atomic_load_u32_relaxed(const uint32_t& src) noexcept {
+  return std::atomic_ref<const uint32_t>(src).load(std::memory_order_relaxed);
+}
+#else
+// Fallback for standard libraries lacking std::atomic_ref (e.g. older Apple Clang libc++).
+FMTLOG_ALWAYS_INLINE void atomic_store_u32_release(uint32_t& dst, uint32_t val) noexcept {
+  __atomic_store_n(&dst, val, __ATOMIC_RELEASE);
+}
+FMTLOG_ALWAYS_INLINE void atomic_store_u32_relaxed(uint32_t& dst, uint32_t val) noexcept {
+  __atomic_store_n(&dst, val, __ATOMIC_RELAXED);
+}
+FMTLOG_ALWAYS_INLINE uint32_t atomic_load_u32_acquire(const uint32_t& src) noexcept {
+  return __atomic_load_n(&src, __ATOMIC_ACQUIRE);
+}
+FMTLOG_ALWAYS_INLINE uint32_t atomic_load_u32_relaxed(const uint32_t& src) noexcept {
+  return __atomic_load_n(&src, __ATOMIC_RELAXED);
+}
+#endif
+
 // Single-Producer Single-Consumer lock-free variable-length ring queue.
-// Uses C++20 std::atomic_ref<uint32_t> with acquire/release semantics on block
-// headers and std::atomic<uint32_t> on read_idx_ for memory safety across both
-// strong (x86-64) and weak (ARM64/RISC-V) memory models.
+// Uses atomic acquire/release semantics on block headers and read_idx_ for
+// memory safety across strong (x86-64) and weak (ARM64/RISC-V) memory models.
 class SPSCVarQueue
 {
 public:
@@ -20,13 +48,11 @@ public:
     uint32_t log_id;
 
     FMTLOG_ALWAYS_INLINE void publish(uint32_t payload_bytes) noexcept {
-      std::atomic_ref<uint32_t>(size).store(
-        payload_bytes + static_cast<uint32_t>(sizeof(MsgHeader)),
-        std::memory_order_release);
+      atomic_store_u32_release(size, payload_bytes + static_cast<uint32_t>(sizeof(MsgHeader)));
     }
 
     FMTLOG_ALWAYS_INLINE uint32_t total_size() const noexcept {
-      return std::atomic_ref<const uint32_t>(size).load(std::memory_order_relaxed);
+      return atomic_load_u32_relaxed(size);
     }
 
     FMTLOG_ALWAYS_INLINE uint32_t payload_size() const noexcept {
@@ -41,10 +67,12 @@ public:
   };
 
   static_assert(sizeof(MsgHeader) == 8, "MsgHeader must remain 8 bytes");
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
   static_assert(alignof(MsgHeader) >= std::atomic_ref<uint32_t>::required_alignment,
                 "MsgHeader alignment must satisfy atomic_ref<uint32_t>");
   static_assert(std::atomic_ref<uint32_t>::is_always_lock_free,
                 "atomic_ref<uint32_t> must be lock-free");
+#endif
 
   static constexpr uint32_t kWrapSentinel = 1;
   static constexpr uint32_t kBlockCount = FMTLOG_QUEUE_SIZE / sizeof(MsgHeader);
@@ -68,9 +96,8 @@ public:
         free_write_cnt_ = kBlockCount - write_idx_;
         if (blk_sz >= free_write_cnt_ && r != 0) {
           // Wrap around: clear slot 0 header before publishing wrap sentinel at write_idx_.
-          std::atomic_ref<uint32_t>(blk_[0].size).store(0, std::memory_order_relaxed);
-          std::atomic_ref<uint32_t>(blk_[write_idx_].size)
-            .store(kWrapSentinel, std::memory_order_release);
+          atomic_store_u32_relaxed(blk_[0].size, 0);
+          atomic_store_u32_release(blk_[write_idx_].size, kWrapSentinel);
           write_idx_ = 0;
           free_write_cnt_ = r;
         }
@@ -86,17 +113,17 @@ public:
     MsgHeader* ret = &blk_[write_idx_];
     write_idx_ += blk_sz;
     free_write_cnt_ -= blk_sz;
-    std::atomic_ref<uint32_t>(blk_[write_idx_].size).store(0, std::memory_order_relaxed);
+    atomic_store_u32_relaxed(blk_[write_idx_].size, 0);
     return ret;
   }
 
   FMTLOG_ALWAYS_INLINE const MsgHeader* front() noexcept {
     uint32_t r = read_idx_.load(std::memory_order_relaxed);
-    uint32_t sz = std::atomic_ref<uint32_t>(blk_[r].size).load(std::memory_order_acquire);
+    uint32_t sz = atomic_load_u32_acquire(blk_[r].size);
     if (sz == kWrapSentinel) [[unlikely]] {
       r = 0;
       read_idx_.store(0, std::memory_order_release);
-      sz = std::atomic_ref<uint32_t>(blk_[0].size).load(std::memory_order_acquire);
+      sz = atomic_load_u32_acquire(blk_[0].size);
     }
     if (sz == 0) {
       return nullptr;
@@ -106,7 +133,7 @@ public:
 
   FMTLOG_ALWAYS_INLINE void pop() noexcept {
     uint32_t r = read_idx_.load(std::memory_order_relaxed);
-    uint32_t sz = std::atomic_ref<uint32_t>(blk_[r].size).load(std::memory_order_relaxed);
+    uint32_t sz = atomic_load_u32_relaxed(blk_[r].size);
     uint32_t blk_sz = (sz + static_cast<uint32_t>(sizeof(MsgHeader)) - 1) /
                       static_cast<uint32_t>(sizeof(MsgHeader));
     read_idx_.store(r + blk_sz, std::memory_order_release);

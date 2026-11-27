@@ -1,5 +1,11 @@
 #pragma once
 
+#define FMTLOG_VERSION_MAJOR 2
+#define FMTLOG_VERSION_MINOR 1
+#define FMTLOG_VERSION_PATCH 0
+#define FMTLOG_VERSION                                                                             \
+  (FMTLOG_VERSION_MAJOR * 10000 + FMTLOG_VERSION_MINOR * 100 + FMTLOG_VERSION_PATCH)
+
 #if !defined(FMT_HEADER_ONLY) && !defined(FMTLOG_USE_COMPILED_FMT)
 #  define FMT_HEADER_ONLY 1
 #endif
@@ -79,6 +85,21 @@ constexpr fmt::string_view level_name(Level lv) noexcept {
   return "UNK";
 }
 
+enum class RotateMode : uint8_t
+{
+  None = 0,
+  Size = 1,         // Rotate when active file size >= max_file_size
+  Daily = 2,        // Rotate at local midnight (YYYY-MM-DD filename suffix)
+  SizeAndDaily = 3, // Rotate on either date change or max_file_size
+};
+
+struct RotateConfig
+{
+  RotateMode mode = RotateMode::None;
+  uint64_t max_file_size = 0; // Byte threshold for Size / SizeAndDaily
+  uint32_t max_files = 0;     // Max archived files kept (excluding active file); 0 = unlimited
+};
+
 struct Stats
 {
   uint64_t logged = 0;
@@ -99,7 +120,7 @@ struct RecordView
   std::size_t file_pos{0};
 };
 
-using LogCallback = void (*)(const RecordView&);
+using LogCallback = void (*)(const RecordView& rec, void* user_data);
 using QueueFullCallback = void (*)(void* user_data);
 
 struct Config
@@ -117,8 +138,10 @@ struct Config
   bool auto_start = false;
   LogCallback callback = nullptr;
   Level callback_min_level = Level::Info;
+  void* callback_user_data = nullptr;
   QueueFullCallback queue_full_callback = nullptr;
   void* queue_full_user_data = nullptr;
+  RotateConfig rotate{};
 };
 
 } // namespace fmtlog

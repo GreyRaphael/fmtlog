@@ -135,7 +135,7 @@ static void test_embedded_nul_and_pointers() {
     std::move(up), &arr);
   v = 100;
   *sp = 200;
-  std::strcpy(arr, "bye");
+  std::memcpy(arr, "bye", 4);
   // Wait: roundtrip already formatted synchronously above before mutations; test deferred below!
   CHECK(!r_ptrs.empty());
   CHECK(r_ptrs.find("(null)|(null)|(null)|(null)|(null)|42|99|77|hi") != std::string::npos);
@@ -274,7 +274,8 @@ static void test_pattern_and_sink() {
   }
 
   // FileSink binary write & fpos tracking
-  const char* tmp_path = "/tmp/fmtlog_sink_unit_test.bin";
+  std::string tmp_path_str = fmtlog_temp_path("fmtlog_sink_unit_test.bin");
+  const char* tmp_path = tmp_path_str.c_str();
   std::remove(tmp_path);
   {
     fmtlog::detail::FileSink sink;
@@ -297,10 +298,115 @@ static void test_pattern_and_sink() {
   std::remove(tmp_path);
 }
 
+static void test_rotation() {
+  namespace fs = std::filesystem;
+  std::string rot_dir_str = fmtlog_temp_path("fmtlog_sink_rot_test");
+  fs::path rot_dir(rot_dir_str);
+  std::error_code ec;
+  fs::remove_all(rot_dir, ec);
+  fs::create_directories(rot_dir, ec);
+
+  // 1. RotateMode::Size with max_files = 2
+  {
+    fs::path base = rot_dir / "size.log";
+    fmtlog::detail::FileSink sink;
+    fmtlog::detail::MemoryBuffer buf;
+    uint64_t errs = 0;
+
+    sink.open_path(base.string().c_str(), true,
+                   fmtlog::RotateConfig{
+                     .mode = fmtlog::RotateMode::Size,
+                     .max_file_size = 20,
+                     .max_files = 2,
+                   },
+                   buf, errs);
+    CHECK(sink.active_path() == base.string());
+
+    for (int i = 0; i < 4; ++i) {
+      std::string payload(24, static_cast<char>('A' + i));
+      buf.append(fmt::string_view(payload));
+      sink.rotate_size(buf, errs);
+    }
+    CHECK(errs == 0);
+    sink.close(buf, errs);
+
+    CHECK(fs::exists(rot_dir / "size.log"));
+    CHECK(fs::exists(rot_dir / "size.1.log"));
+    CHECK(fs::exists(rot_dir / "size.2.log"));
+    CHECK(!fs::exists(rot_dir / "size.3.log"));
+  }
+
+  // 2. RotateMode::Daily across deterministic dates with max_files = 2
+  {
+    fs::path base = rot_dir / "daily.log";
+    fmtlog::detail::FileSink sink;
+    fmtlog::detail::MemoryBuffer buf;
+    uint64_t errs = 0;
+
+    sink.open_path(base.string().c_str(), true,
+                   fmtlog::RotateConfig{
+                     .mode = fmtlog::RotateMode::Daily,
+                     .max_files = 2,
+                   },
+                   buf, errs, 20261127);
+    CHECK(sink.active_path() == (rot_dir / "daily.2026-11-27.log").string());
+    buf.append(fmt::string_view("day1\n"));
+
+    for (int32_t d : {20261128, 20261129, 20261130}) {
+      CHECK(sink.needs_daily_rotate(d));
+      sink.rotate_daily(d, buf, errs);
+      buf.append(fmt::string_view("next\n"));
+    }
+    CHECK(errs == 0);
+    sink.close(buf, errs);
+
+    // Active (2026-11-30) + 2 newest archives (2026-11-28, 2026-11-29); 2026-11-27 pruned
+    CHECK(!fs::exists(rot_dir / "daily.2026-11-27.log"));
+    CHECK(fs::exists(rot_dir / "daily.2026-11-28.log"));
+    CHECK(fs::exists(rot_dir / "daily.2026-11-29.log"));
+    CHECK(fs::exists(rot_dir / "daily.2026-11-30.log"));
+  }
+
+  // 3. RotateMode::SizeAndDaily (same-day size rollovers + day change + max_files pruning)
+  {
+    fs::path base = rot_dir / "both.log";
+    fmtlog::detail::FileSink sink;
+    fmtlog::detail::MemoryBuffer buf;
+    uint64_t errs = 0;
+
+    sink.open_path(base.string().c_str(), true,
+                   fmtlog::RotateConfig{
+                     .mode = fmtlog::RotateMode::SizeAndDaily,
+                     .max_file_size = 16,
+                     .max_files = 2,
+                   },
+                   buf, errs, 20261127);
+
+    for (int i = 0; i < 3; ++i) {
+      buf.append(fmt::string_view("01234567890123456789"));
+      sink.rotate_size(buf, errs);
+    }
+    sink.rotate_daily(20261128, buf, errs);
+    buf.append(fmt::string_view("newday\n"));
+    sink.close(buf, errs);
+    CHECK(errs == 0);
+
+    CHECK(fs::exists(rot_dir / "both.2026-11-28.log"));
+    CHECK(fs::exists(rot_dir / "both.2026-11-27.log"));
+    CHECK(fs::exists(rot_dir / "both.2026-11-27.3.log"));
+    // Older archives .1 and .2 pruned by max_files = 2
+    CHECK(!fs::exists(rot_dir / "both.2026-11-27.1.log"));
+    CHECK(!fs::exists(rot_dir / "both.2026-11-27.2.log"));
+  }
+
+  fs::remove_all(rot_dir, ec);
+}
+
 int main() {
   test_embedded_nul_and_pointers();
   test_alignment_dtor_and_named_args();
   test_pattern_and_sink();
+  test_rotation();
   std::printf("codec_pattern_test passed\n");
   return 0;
 }

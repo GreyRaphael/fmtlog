@@ -15,10 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <source_location>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,7 +30,9 @@
 #  endif
 #  include <processthreadsapi.h>
 #  include <windows.h>
-#else
+#elif defined(__APPLE__)
+#  include <pthread.h>
+#elif defined(__linux__)
 #  include <sys/syscall.h>
 #  include <unistd.h>
 #endif
@@ -148,15 +150,18 @@ public:
     if (cfg.header_pattern != nullptr) {
       pattern_.compile(cfg.header_pattern);
     }
-    set_callback(cfg.callback, cfg.callback_min_level);
+    set_callback(cfg.callback, cfg.callback_min_level, cfg.callback_user_data);
     set_queue_full_callback(cfg.queue_full_callback, cfg.queue_full_user_data);
 
     uint64_t errs = 0;
     if (cfg.filename != nullptr) {
-      sink_.set_file(FileSink::open_file_checked(cfg.filename, cfg.truncate), true, membuf_, errs);
+      sink_.open_path(cfg.filename, cfg.truncate, cfg.rotate, membuf_, errs);
     }
     else if (cfg.file != nullptr) {
       sink_.set_file(cfg.file, cfg.manage_file, membuf_, errs);
+    }
+    else {
+      sink_.set_rotate(cfg.rotate, membuf_, errs);
     }
     record_sink_errors(errs);
 
@@ -184,10 +189,15 @@ public:
     if (new_tb == nullptr) [[unlikely]] {
       return;
     }
+    uint64_t tid = 0;
 #ifdef _WIN32
-    uint32_t tid = static_cast<uint32_t>(::GetCurrentThreadId());
+    tid = static_cast<uint64_t>(::GetCurrentThreadId());
+#elif defined(__APPLE__)
+    ::pthread_threadid_np(nullptr, &tid);
+#elif defined(__linux__)
+    tid = static_cast<uint64_t>(::syscall(SYS_gettid));
 #else
-    uint32_t tid = static_cast<uint32_t>(::syscall(SYS_gettid));
+    tid = static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 #endif
     auto res = fmt::format_to_n(new_tb->name, sizeof(new_tb->name) - 1, "{}", tid);
     new_tb->name_len = static_cast<uint8_t>(res.size);
@@ -214,8 +224,18 @@ public:
     tb->name_ver.fetch_add(1, std::memory_order_release);
   }
 
-  void set_log_file(const char* filename, bool truncate) {
-    set_log_file(FileSink::open_file_checked(filename, truncate), true);
+  void set_log_file(const char* filename, bool truncate, const RotateConfig& rotate = {}) {
+    std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
+    uint64_t errs = 0;
+    sink_.open_path(filename, truncate, rotate, membuf_, errs);
+    record_sink_errors(errs);
+  }
+
+  void set_rotate(const RotateConfig& rotate) {
+    std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
+    uint64_t errs = 0;
+    sink_.set_rotate(rotate, membuf_, errs);
+    record_sink_errors(errs);
   }
 
   void set_log_file(std::FILE* fp, bool manage) {
@@ -255,10 +275,11 @@ public:
     sink_.flush_log_level = lv;
   }
 
-  void set_callback(LogCallback cb, Level min_level) noexcept {
+  void set_callback(LogCallback cb, Level min_level, void* user_data = nullptr) noexcept {
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
     log_cb_ = cb;
     min_cb_level_ = min_level;
+    log_cb_user_data_ = user_data;
   }
 
   void set_queue_full_callback(QueueFullCallback cb, void* user_data) noexcept {
@@ -275,12 +296,19 @@ public:
   void start_polling(std::chrono::nanoseconds interval) noexcept {
     stop_polling();
     poll_interval_ns_.store(interval.count(), std::memory_order_relaxed);
-    polling_thread_ = std::jthread([this](std::stop_token st) { polling_loop(st); });
+    {
+      std::lock_guard<std::mutex> lk(wake_mutex_);
+      stop_requested_ = false;
+    }
+    polling_thread_ = std::thread([this]() { polling_loop(); });
   }
 
   void stop_polling() noexcept {
     if (!polling_thread_.joinable()) return;
-    polling_thread_.request_stop();
+    {
+      std::lock_guard<std::mutex> lk(wake_mutex_);
+      stop_requested_ = true;
+    }
     wake_cv_.notify_all();
     polling_thread_.join();
   }
@@ -642,6 +670,12 @@ private:
     int64_t ts_ns = tscns_.tsc2ns(tsc);
     date_cache_.update(ts_ns);
 
+    if (sink_.needs_daily_rotate(date_cache_.ymd_key())) [[unlikely]] {
+      uint64_t errs = 0;
+      sink_.rotate_daily(date_cache_.ymd_key(), membuf_, errs);
+      record_sink_errors(errs);
+    }
+
     std::size_t header_pos = membuf_.size();
     pattern_.format(membuf_, date_cache_, info.level, short_loc, full_loc, func_name, thread_name);
     std::size_t body_pos = membuf_.size();
@@ -656,23 +690,29 @@ private:
     if (log_cb_ != nullptr &&
         static_cast<uint8_t>(info.level) >= static_cast<uint8_t>(min_cb_level_)) {
       log_cb_(RecordView{
-        .timestamp_ns = ts_ns,
-        .level = info.level,
-        .location = full_loc,
-        .base_pos = base_pos,
-        .function = func_name,
-        .thread_name = thread_name,
-        .message = fmt::string_view(membuf_.data() + header_pos, membuf_.size() - header_pos),
-        .body_pos = body_pos - header_pos,
-        .file_pos = sink_.file_pos() + header_pos,
-      });
+                .timestamp_ns = ts_ns,
+                .level = info.level,
+                .location = full_loc,
+                .base_pos = base_pos,
+                .function = func_name,
+                .thread_name = thread_name,
+                .message = fmt::string_view(membuf_.data() + header_pos, membuf_.size() - header_pos),
+                .body_pos = body_pos - header_pos,
+                .file_pos = sink_.file_pos() + header_pos,
+              },
+              log_cb_user_data_);
     }
 
     membuf_.push_back('\n');
     logged_.fetch_add(1, std::memory_order_relaxed);
 
-    if (membuf_.size() >= sink_.flush_buf_size ||
-        static_cast<uint8_t>(info.level) >= static_cast<uint8_t>(sink_.flush_log_level)) {
+    if (sink_.needs_size_rotate(membuf_.size())) [[unlikely]] {
+      uint64_t errs = 0;
+      sink_.rotate_size(membuf_, errs);
+      record_sink_errors(errs);
+    }
+    else if (membuf_.size() >= sink_.flush_buf_size ||
+             static_cast<uint8_t>(info.level) >= static_cast<uint8_t>(sink_.flush_log_level)) {
       flush_sink();
     }
   }
@@ -705,75 +745,75 @@ private:
       }
     }
 
-    if (bg_thread_buffers_.empty()) return;
+    if (!bg_thread_buffers_.empty()) {
+      if (bg_thread_buffers_.size() == 1) {
+        auto& node = bg_thread_buffers_[0];
+        const auto* h = node.header;
+        if (h != nullptr) {
+          node.refresh_name();
+          do {
+            if (h->log_id >= registry_.bg_size()) [[unlikely]] {
+              registry_.drain_pending();
+              if (h->log_id >= registry_.bg_size()) break;
+            }
+            int64_t msg_tsc = 0;
+            std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
+            if (msg_tsc > cutoff_tsc) break;
 
-    if (bg_thread_buffers_.size() == 1) {
-      auto& node = bg_thread_buffers_[0];
-      const auto* h = node.header;
-      if (h != nullptr) {
-        node.refresh_name();
-        do {
-          if (h->log_id >= registry_.bg_size()) [[unlikely]] {
-            registry_.drain_pending();
-            if (h->log_id >= registry_.bg_size()) break;
-          }
+            handle_log(node.cached_name, h);
+            node.tb->queue.pop();
+            h = node.tb->queue.front();
+            node.header = h;
+          } while (h != nullptr);
+        }
+      }
+      else {
+        for (std::size_t i = bg_thread_buffers_.size() / 2 + 1; i > 0; --i) {
+          adjust_heap(i - 1);
+        }
+
+        const std::size_t n = bg_thread_buffers_.size();
+        while (true) {
+          auto& top = bg_thread_buffers_[0];
+          const auto* h = top.header;
+          if (h == nullptr) break;
+
           int64_t msg_tsc = 0;
           std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
           if (msg_tsc > cutoff_tsc) break;
 
-          handle_log(node.cached_name, h);
-          node.tb->queue.pop();
-          h = node.tb->queue.front();
-          node.header = h;
-        } while (h != nullptr);
-      }
-    }
-    else {
-      for (std::size_t i = bg_thread_buffers_.size() / 2 + 1; i > 0; --i) {
-        adjust_heap(i - 1);
-      }
-
-      const std::size_t n = bg_thread_buffers_.size();
-      while (true) {
-        auto& top = bg_thread_buffers_[0];
-        const auto* h = top.header;
-        if (h == nullptr) break;
-
-        int64_t msg_tsc = 0;
-        std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
-        if (msg_tsc > cutoff_tsc) break;
-
-        int64_t batch_limit = cutoff_tsc;
-        if (const auto* c1 = bg_thread_buffers_[1].header) {
-          int64_t t1 = 0;
-          std::memcpy(&t1, c1->payload(), sizeof(int64_t));
-          if (t1 < batch_limit) batch_limit = t1;
-        }
-        if (n > 2) {
-          if (const auto* c2 = bg_thread_buffers_[2].header) {
-            int64_t t2 = 0;
-            std::memcpy(&t2, c2->payload(), sizeof(int64_t));
-            if (t2 < batch_limit) batch_limit = t2;
+          int64_t batch_limit = cutoff_tsc;
+          if (const auto* c1 = bg_thread_buffers_[1].header) {
+            int64_t t1 = 0;
+            std::memcpy(&t1, c1->payload(), sizeof(int64_t));
+            if (t1 < batch_limit) batch_limit = t1;
           }
-        }
-
-        top.refresh_name();
-        do {
-          if (h->log_id >= registry_.bg_size()) [[unlikely]] {
-            registry_.drain_pending();
-            if (h->log_id >= registry_.bg_size()) goto done_heap_drain;
+          if (n > 2) {
+            if (const auto* c2 = bg_thread_buffers_[2].header) {
+              int64_t t2 = 0;
+              std::memcpy(&t2, c2->payload(), sizeof(int64_t));
+              if (t2 < batch_limit) batch_limit = t2;
+            }
           }
-          handle_log(top.cached_name, h);
-          top.tb->queue.pop();
-          h = top.tb->queue.front();
-          top.header = h;
-          if (h == nullptr) break;
-          std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
-        } while (msg_tsc <= batch_limit);
 
-        adjust_heap(0);
+          top.refresh_name();
+          do {
+            if (h->log_id >= registry_.bg_size()) [[unlikely]] {
+              registry_.drain_pending();
+              if (h->log_id >= registry_.bg_size()) goto done_heap_drain;
+            }
+            handle_log(top.cached_name, h);
+            top.tb->queue.pop();
+            h = top.tb->queue.front();
+            top.header = h;
+            if (h == nullptr) break;
+            std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
+          } while (msg_tsc <= batch_limit);
+
+          adjust_heap(0);
+        }
+      done_heap_drain:;
       }
-    done_heap_drain:;
     }
 
     if (membuf_.size() == 0) return;
@@ -790,8 +830,8 @@ private:
     }
   }
 
-  void polling_loop(std::stop_token st) {
-    while (!st.stop_requested()) {
+  void polling_loop() {
+    while (true) {
       int64_t before = tscns_.rdns();
       {
         std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
@@ -799,13 +839,20 @@ private:
       }
       int64_t elapsed = tscns_.rdns() - before;
       int64_t interval = poll_interval_ns_.load(std::memory_order_relaxed);
+
+      std::unique_lock<std::mutex> sleep_lk(wake_mutex_);
+      if (stop_requested_) {
+        break;
+      }
       if (interval <= 0) {
+        sleep_lk.unlock();
         std::this_thread::yield();
       }
       else if (elapsed < interval) {
-        std::unique_lock<std::mutex> sleep_lk(wake_mutex_);
-        wake_cv_.wait_for(sleep_lk, st, std::chrono::nanoseconds(interval - elapsed),
-                          [] { return false; });
+        if (wake_cv_.wait_for(sleep_lk, std::chrono::nanoseconds(interval - elapsed),
+                              [this]() { return stop_requested_; })) {
+          break;
+        }
       }
     }
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
@@ -833,6 +880,7 @@ private:
 
   LogCallback log_cb_{nullptr};
   Level min_cb_level_{Level::Info};
+  void* log_cb_user_data_{nullptr};
 
   std::atomic<uint64_t> logged_{0};
   std::atomic<uint64_t> dropped_{0};
@@ -840,8 +888,9 @@ private:
 
   std::recursive_mutex poll_mutex_;
   std::mutex wake_mutex_;
-  std::condition_variable_any wake_cv_;
-  std::jthread polling_thread_;
+  std::condition_variable wake_cv_;
+  bool stop_requested_{false};
+  std::thread polling_thread_;
 };
 
 } // namespace fmtlog::detail

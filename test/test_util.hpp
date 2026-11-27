@@ -2,6 +2,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <string>
 
 #define CHECK(expr)                                                                                \
   do {                                                                                             \
@@ -10,3 +12,12 @@
       std::abort();                                                                                \
     }                                                                                              \
   } while (false)
+
+inline std::string fmtlog_temp_path(const char* name) {
+  std::error_code ec;
+  auto dir = std::filesystem::temp_directory_path(ec);
+  if (ec || dir.empty()) {
+    return name;
+  }
+  return (dir / name).string();
+}

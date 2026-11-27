@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -63,8 +64,13 @@ static void run_frontend_case(const char* name, Fn&& fn) {
 }
 
 static void run_backend_throughput() {
+#ifdef _WIN32
+  const char* null_sink = "NUL";
+#else
+  const char* null_sink = "/dev/null";
+#endif
   fmtlog::init({
-    .filename = "/dev/null",
+    .filename = null_sink,
     .truncate = true,
     .level = fmtlog::Level::Info,
     .header_pattern = "{HMSf} {s:<16} {l}[{t:<6}] ",
@@ -130,10 +136,11 @@ static void run_single_thread_benchmarks() {
 }
 #else
 
-static std::atomic<uint64_t> g_cb_bytes{0};
-
-static void bench_cb(const fmtlog::RecordView& rec) {
-  g_cb_bytes.fetch_add(rec.message.size() + 1, std::memory_order_relaxed);
+static void bench_cb(const fmtlog::RecordView& rec, void* user_data) {
+  auto* bytes = static_cast<std::atomic<uint64_t>*>(user_data);
+  if (bytes != nullptr) {
+    bytes->fetch_add(rec.message.size() + 1, std::memory_order_relaxed);
+  }
 }
 
 enum class MtMode
@@ -150,9 +157,13 @@ static void run_multithread_throughput(MtMode mode) {
   constexpr int kPerThread = 250'000;
   constexpr uint64_t kTotal = static_cast<uint64_t>(kThreads) * kPerThread;
 
-  const char* path = "/tmp/fmtlog_bench_mt.log";
+  std::error_code ec;
+  auto tmp_dir = std::filesystem::temp_directory_path(ec);
+  std::string path_str =
+    (!ec && !tmp_dir.empty()) ? (tmp_dir / "fmtlog_bench_mt.log").string() : "fmtlog_bench_mt.log";
+  const char* path = path_str.c_str();
   std::remove(path);
-  g_cb_bytes.store(0, std::memory_order_relaxed);
+  std::atomic<uint64_t> cb_bytes{0};
 
   auto before = fmtlog::stats();
   fmtlog::init({
@@ -165,10 +176,11 @@ static void run_multithread_throughput(MtMode mode) {
     .auto_start = true,
     .callback = bench_cb,
     .callback_min_level = fmtlog::Level::Info,
+    .callback_user_data = &cb_bytes,
   });
 
   std::atomic<int> ready{0};
-  std::vector<std::jthread> thrs;
+  std::vector<std::thread> thrs;
   thrs.reserve(kThreads);
 
   for (int tid = 0; tid < kThreads; ++tid) {
@@ -211,7 +223,7 @@ static void run_multithread_throughput(MtMode mode) {
   auto after = fmtlog::stats();
   uint64_t logged = after.logged - before.logged;
   uint64_t dropped = after.dropped - before.dropped;
-  uint64_t bytes = g_cb_bytes.load(std::memory_order_relaxed);
+  uint64_t bytes = cb_bytes.load(std::memory_order_relaxed);
 
   const char* label = (mode == MtMode::Macro) ? "Macro"
                       : (mode == MtMode::Cpp20Runtime ? "C++20" : "C++20 _cf");

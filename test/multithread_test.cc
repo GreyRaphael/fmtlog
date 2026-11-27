@@ -8,16 +8,19 @@
 #include <thread>
 #include <vector>
 
-static std::atomic<uint64_t> g_cb_count{0};
-
-static void counting_cb(const fmtlog::RecordView&) {
-  g_cb_count.fetch_add(1, std::memory_order_relaxed);
+static void counting_cb(const fmtlog::RecordView&, void* user_data) {
+  auto* cnt = static_cast<std::atomic<uint64_t>*>(user_data);
+  if (cnt != nullptr) {
+    cnt->fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 int main() {
   using namespace std::chrono_literals;
-  const char* log_path = "/tmp/fmtlog_mt_test.log";
-  const char* reconfig_path = "/tmp/fmtlog_mt_reconfig.log";
+  std::string log_path_str = fmtlog_temp_path("fmtlog_mt_test.log");
+  std::string reconfig_path_str = fmtlog_temp_path("fmtlog_mt_reconfig.log");
+  const char* log_path = log_path_str.c_str();
+  const char* reconfig_path = reconfig_path_str.c_str();
   std::remove(log_path);
   std::remove(reconfig_path);
 
@@ -35,7 +38,7 @@ int main() {
   });
 
   std::atomic<int> ready{0};
-  std::vector<std::jthread> workers;
+  std::vector<std::thread> workers;
   workers.reserve(kThreads);
 
   for (int tid = 0; tid < kThreads; ++tid) {
@@ -71,7 +74,7 @@ int main() {
   // Phase 2: 32 short-lived churn threads + concurrent dynamic reconfiguration
   constexpr int kChurnThreads = 32;
   constexpr int kChurnPerThread = 100;
-  g_cb_count.store(0, std::memory_order_relaxed);
+  std::atomic<uint64_t> cb_count{0};
   auto before_churn = fmtlog::stats();
 
   fmtlog::init({
@@ -82,9 +85,10 @@ int main() {
     .auto_start = true,
     .callback = counting_cb,
     .callback_min_level = fmtlog::Level::Info,
+    .callback_user_data = &cb_count,
   });
 
-  std::vector<std::jthread> churn_thrs;
+  std::vector<std::thread> churn_thrs;
   churn_thrs.reserve(kChurnThreads);
   for (int t = 0; t < kChurnThreads; ++t) {
     churn_thrs.emplace_back([t]() {
@@ -110,7 +114,7 @@ int main() {
   CHECK(after_churn.logged - before_churn.logged == kChurnThreads * kChurnPerThread);
   CHECK(after_churn.dropped == 0);
   CHECK(after_churn.write_errors == 0);
-  CHECK(g_cb_count.load(std::memory_order_relaxed) == kChurnThreads * kChurnPerThread);
+  CHECK(cb_count.load(std::memory_order_relaxed) == kChurnThreads * kChurnPerThread);
 
   fmtlog::shutdown();
   std::remove(log_path);

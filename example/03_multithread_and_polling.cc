@@ -5,32 +5,37 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-static void print_log_preview(const char* path, int max_lines) {
-  std::FILE* fp = std::fopen(path, "rb");
-  if (fp == nullptr) return;
-  char line[512];
+static void print_log_preview(const std::string& path, int max_lines) {
+  std::ifstream in(path);
+  if (!in.is_open()) return;
+  std::string line;
   int count = 0;
-  std::printf("--- Preview (%s) ---\n", path);
-  while (count < max_lines && std::fgets(line, sizeof(line), fp) != nullptr) {
-    std::fputs(line, stdout);
+  std::printf("--- Preview (%s) ---\n", path.c_str());
+  while (count < max_lines && std::getline(in, line)) {
+    std::printf("%s\n", line.c_str());
     ++count;
   }
-  std::fclose(fp);
 }
 
 int main() {
   using namespace std::chrono_literals;
+  namespace fs = std::filesystem;
 
-  const char* log_path = "/tmp/fmtlog_ex03.log";
-  std::remove(log_path);
+  std::error_code ec;
+  auto tmp_dir = fs::temp_directory_path(ec);
+  std::string log_path =
+    (!ec && !tmp_dir.empty()) ? (tmp_dir / "fmtlog_ex03.log").string() : "fmtlog_ex03.log";
+  std::remove(log_path.c_str());
 
-  // Enable background jthread polling and include {fn} function name in headers.
+  // Enable background polling and include {fn} function name in headers.
   fmtlog::init({
-    .filename = log_path,
+    .filename = log_path.c_str(),
     .truncate = true,
     .level = fmtlog::Level::Info,
     .header_pattern = "{YmdHMSf} {s:<26} {l}[{t:<8}] ({fn}) ",
@@ -45,7 +50,7 @@ int main() {
 
   // Launch 4 worker threads; ThreadBuffers are auto-allocated and reclaimed on exit.
   constexpr int kWorkers = 4;
-  std::vector<std::jthread> workers;
+  std::vector<std::thread> workers;
   workers.reserve(kWorkers);
   for (int id = 0; id < kWorkers; ++id) {
     workers.emplace_back([id]() {
@@ -74,6 +79,6 @@ int main() {
               static_cast<unsigned long long>(st.write_errors));
 
   print_log_preview(log_path, 8);
-  std::remove(log_path);
+  std::remove(log_path.c_str());
   return 0;
 }
