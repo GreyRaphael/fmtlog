@@ -71,7 +71,7 @@ int main() {
 
 ## 场景示例（`example/`）
 
-仓库在 [example/](example/) 目录提供了 4 个可直接编译运行的场景示例（默认随顶层构建一起生成）：
+仓库在 [example/](example/) 目录提供了 5 个可直接编译运行的场景示例（默认随顶层构建一起生成）：
 
 | 示例 | 涵盖场景 |
 | :--- | :--- |
@@ -79,6 +79,7 @@ int main() {
 | [02_formatting_and_types.cc](example/02_formatting_and_types.cc) | 命名参数、`<fmt/ranges.h>` 容器、自定义 `fmt::formatter`、延迟指针/智能指针与空指针安全、含 `\0` 二进制串、`_cf` / `compile()` |
 | [03_multithread_and_polling.cc](example/03_multithread_and_polling.cc) | 后台 `std::jthread` 自动轮询、自定义 Header Pattern（含 `{fn}`）、多线程命名、频率限流 `log_limit`/`logil` 与单次日志 |
 | [04_callbacks_and_monitoring.cc](example/04_callbacks_and_monitoring.cc) | 实时告警回调 `RecordView`、队列满回调监控、运行时切换文件与动态调级、`stats()` 状态观测 |
+| [05_header_pattern.cc](example/05_header_pattern.cc) | 通过 `set_header_pattern()` 动态切换多种日志头格式（默认 / 微秒+函数名 / 星期月份 / 纳秒+全路径 / 结构化键值 / 纯消息体） |
 
 运行方式：
 
@@ -88,6 +89,7 @@ int main() {
 ./.build/example/02_formatting_and_types
 ./.build/example/03_multithread_and_polling
 ./.build/example/04_callbacks_and_monitoring
+./.build/example/05_header_pattern
 ```
 
 ---
@@ -112,7 +114,7 @@ cd fmtlog
 | 选项 | 默认值 | 说明 |
 | :--- | :---: | :--- |
 | `FMTLOG_BUILD_TESTS` | 顶层构建 `ON` | 构建 `test/` 中的 5 组 CTest 单元测试 |
-| `FMTLOG_BUILD_EXAMPLES` | 顶层构建 `ON` | 构建 `example/` 中的 4 个场景示例 |
+| `FMTLOG_BUILD_EXAMPLES` | 顶层构建 `ON` | 构建 `example/` 中的 5 个场景示例 |
 | `FMTLOG_BUILD_BENCH` | 顶层构建 `ON` | 构建 `bench/` 性能基准测试程序 |
 | `FMTLOG_USE_HEADER_ONLY_FMT` | `ON` | 默认 header-only `{fmt}`；设为 `OFF` 改用编译版 `fmt::fmt` |
 | `FMTLOG_USE_EXTERNAL_FMT` | `OFF` | 设为 `ON` 时通过 `find_package(fmt 12.2.1)` 查找外部安装包 |
@@ -306,7 +308,7 @@ fmtlog/
 │       ├── registry.hpp        # 日志站点注册表、TLS 调用点缓存与限流分块表
 │       ├── sink.hpp            # 二进制模式 FILE* 写入器与刷盘策略
 │       └── engine.hpp          # Construct-on-First-Use 核心引擎、最小堆归并、jthread 轮询
-├── example/                    # 4 个可运行的多场景使用示例
+├── example/                    # 5 个可运行的多场景使用示例
 ├── test/                       # 5 组核心 CTest 回归测试（队列/时钟/编解码/API/并发/配置宏）
 └── bench/                      # 延迟与多线程吞吐性能基准测试
 ```
