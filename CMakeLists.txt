@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(fmtlog VERSION 2.1.1 LANGUAGES CXX)
+project(fmtlog VERSION 2.1.2 LANGUAGES CXX)
 
 string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" FMTLOG_IS_TOP_LEVEL)
 

@@ -2,7 +2,7 @@
 
 #define FMTLOG_VERSION_MAJOR 2
 #define FMTLOG_VERSION_MINOR 1
-#define FMTLOG_VERSION_PATCH 1
+#define FMTLOG_VERSION_PATCH 2
 #define FMTLOG_VERSION                                                                             \
   (FMTLOG_VERSION_MAJOR * 10000 + FMTLOG_VERSION_MINOR * 100 + FMTLOG_VERSION_PATCH)
 
