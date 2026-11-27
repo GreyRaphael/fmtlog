@@ -73,8 +73,7 @@ inline Level get_level() noexcept {
 }
 
 FMTLOG_ALWAYS_INLINE bool check_level(Level lv) noexcept {
-  auto* eng = detail::Engine::try_instance();
-  return eng != nullptr && eng->check_level(lv);
+  return detail::Engine::check_level_fast(lv);
 }
 
 inline void set_thread_name(const char* name) noexcept {
@@ -179,13 +178,13 @@ struct TlsCallSiteSlot
 };
 
 inline constexpr std::size_t kTlsCallSiteCacheSize = 512;
+inline constinit thread_local std::array<TlsCallSiteSlot, kTlsCallSiteCacheSize>
+  g_tls_call_site_cache{};
 
 template <typename... Args>
 FMTLOG_ALWAYS_INLINE uint32_t get_or_resolve_site_id(Engine& eng, const std::source_location& loc,
                                                     Level lv, fmt::string_view fmt_str,
                                                     Args&&... args) {
-  static thread_local std::array<TlsCallSiteSlot, kTlsCallSiteCacheSize> cache{};
-
   const char* file = loc.file_name();
   const char* fmt_ptr = fmt_str.data();
   uint32_t line = loc.line();
@@ -196,7 +195,7 @@ FMTLOG_ALWAYS_INLINE uint32_t get_or_resolve_site_id(Engine& eng, const std::sou
            (static_cast<std::uintptr_t>(line) * 0x9e3779b97f4a7c15ULL) ^
            static_cast<std::uintptr_t>(lv_u8);
   h ^= (h >> 16);
-  auto& slot = cache[h & (kTlsCallSiteCacheSize - 1)];
+  auto& slot = g_tls_call_site_cache[h & (kTlsCallSiteCacheSize - 1)];
   if (slot.file == file && slot.line == line && slot.fmt_ptr == fmt_ptr && slot.level == lv_u8 &&
       slot.log_id != 0) [[likely]] {
     return slot.log_id;
@@ -212,8 +211,11 @@ FMTLOG_ALWAYS_INLINE uint32_t get_or_resolve_site_id(Engine& eng, const std::sou
 template <typename... Args>
 FMTLOG_ALWAYS_INLINE void log(Level lv, FormatWithLocation<std::type_identity_t<Args>...> fmt_loc,
                               Args&&... args) noexcept {
-  auto* eng = detail::Engine::try_instance();
-  if (eng == nullptr || !eng->check_level(lv)) {
+  if (!check_level(lv)) {
+    return;
+  }
+  auto* eng = detail::Engine::fast_instance();
+  if (eng == nullptr) [[unlikely]] {
     return;
   }
   uint32_t id = 0;
@@ -255,8 +257,11 @@ FMTLOG_ALWAYS_INLINE void error(FormatWithLocation<std::type_identity_t<Args>...
 template <typename... Args>
 inline void log_once(Level lv, OnceFormatWithLocation<std::type_identity_t<Args>...> fmt_loc,
                      Args&&... args) noexcept {
-  auto* eng = detail::Engine::try_instance();
-  if (eng == nullptr || !eng->check_level(lv)) {
+  if (!check_level(lv)) {
+    return;
+  }
+  auto* eng = detail::Engine::fast_instance();
+  if (eng == nullptr) [[unlikely]] {
     return;
   }
   eng->log_once(fmt_loc.loc, lv, fmt_loc.fmt, std::forward<Args>(args)...);
@@ -266,8 +271,11 @@ template <typename Rep, typename Period, typename... Args>
 inline void log_limit(std::chrono::duration<Rep, Period> min_interval, Level lv,
                       FormatWithLocation<std::type_identity_t<Args>...> fmt_loc,
                       Args&&... args) noexcept {
-  auto* eng = detail::Engine::try_instance();
-  if (eng == nullptr || !eng->check_level(lv)) {
+  if (!check_level(lv)) {
+    return;
+  }
+  auto* eng = detail::Engine::fast_instance();
+  if (eng == nullptr) [[unlikely]] {
     return;
   }
   uint32_t id = 0;

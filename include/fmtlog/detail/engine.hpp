@@ -80,6 +80,13 @@ struct ThreadBufferOwner
   }
 };
 
+class Engine;
+
+inline constinit std::atomic<bool> g_destroyed{false};
+inline constinit std::atomic<Engine*> g_fast_engine{nullptr};
+inline constinit std::atomic<Level> g_current_level{Level::Info};
+inline constinit thread_local ThreadBuffer* g_tls_buffer = nullptr;
+
 class Engine
 {
 public:
@@ -93,19 +100,24 @@ public:
     return inst;
   }
 
+  static FMTLOG_ALWAYS_INLINE Engine* fast_instance() noexcept {
+    Engine* eng = g_fast_engine.load(std::memory_order_acquire);
+    if (eng != nullptr) [[likely]] {
+      return eng;
+    }
+    return try_instance();
+  }
+
   static Engine* try_instance() noexcept {
-    if (destroyed_.load(std::memory_order_acquire)) [[unlikely]] {
+    if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
       return nullptr;
     }
     return &instance();
   }
 
-  static bool is_destroyed() noexcept { return destroyed_.load(std::memory_order_acquire); }
+  static bool is_destroyed() noexcept { return g_destroyed.load(std::memory_order_acquire); }
 
-  static ThreadBuffer*& tls_buffer() noexcept {
-    static thread_local ThreadBuffer* tb = nullptr;
-    return tb;
-  }
+  static ThreadBuffer*& tls_buffer() noexcept { return g_tls_buffer; }
 
   static ThreadBufferOwner& tls_owner() noexcept {
     static thread_local ThreadBufferOwner owner;
@@ -114,7 +126,7 @@ public:
 
   Engine() {
     tscns_.init();
-    current_level_.store(Level::Info, std::memory_order_relaxed);
+    g_current_level.store(Level::Info, std::memory_order_relaxed);
     std::FILE* default_fp = stdout;
     uint64_t errs = 0;
     sink_.set_file(default_fp, false, membuf_, errs);
@@ -129,12 +141,15 @@ public:
 
     thread_buffers_.reserve(16);
     bg_thread_buffers_.reserve(16);
+    membuf_.reserve(sink_.flush_buf_size + 4096);
     std::memset(membuf_.data(), 0, membuf_.capacity());
+    g_fast_engine.store(this, std::memory_order_release);
   }
 
   ~Engine() {
     shutdown();
-    destroyed_.store(true, std::memory_order_release);
+    g_fast_engine.store(nullptr, std::memory_order_release);
+    g_destroyed.store(true, std::memory_order_release);
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
     release_all_buffers_locked();
   }
@@ -175,7 +190,7 @@ public:
   void shutdown() {
     stop_polling();
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
-    current_level_.store(Level::Off, std::memory_order_release);
+    g_current_level.store(Level::Off, std::memory_order_release);
     poll_locked(true);
     uint64_t errs = 0;
     sink_.close(membuf_, errs);
@@ -184,22 +199,24 @@ public:
     }
   }
 
-  FMTLOG_ALWAYS_INLINE bool check_level(Level lv) const noexcept {
+  static FMTLOG_ALWAYS_INLINE bool check_level_fast(Level lv) noexcept {
 #ifdef FMTLOG_NO_CHECK_LEVEL
     (void)lv;
-    return !destroyed_.load(std::memory_order_relaxed);
+    return !g_destroyed.load(std::memory_order_relaxed);
 #else
     return static_cast<uint8_t>(lv) >=
-           static_cast<uint8_t>(current_level_.load(std::memory_order_relaxed));
+           static_cast<uint8_t>(g_current_level.load(std::memory_order_relaxed));
 #endif
   }
 
-  void set_level(Level lv) noexcept { current_level_.store(lv, std::memory_order_release); }
+  FMTLOG_ALWAYS_INLINE bool check_level(Level lv) const noexcept { return check_level_fast(lv); }
 
-  Level get_level() const noexcept { return current_level_.load(std::memory_order_acquire); }
+  void set_level(Level lv) noexcept { g_current_level.store(lv, std::memory_order_release); }
+
+  Level get_level() const noexcept { return g_current_level.load(std::memory_order_acquire); }
 
   void preallocate() noexcept {
-    if (destroyed_.load(std::memory_order_acquire)) [[unlikely]] {
+    if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
       return;
     }
     ThreadBuffer*& tb = tls_buffer();
@@ -381,9 +398,6 @@ public:
   template <typename... Args>
   FMTLOG_ALWAYS_INLINE void log(uint32_t log_id, int64_t tsc, Level lv, Args&&... args) noexcept {
     (void)lv;
-    if (destroyed_.load(std::memory_order_relaxed)) [[unlikely]] {
-      return;
-    }
     constexpr std::size_t kCstrCount = fmt::detail::count<(CStringArg<Args>)...>();
     std::size_t cstring_sizes[kCstrCount > 0 ? kCstrCount : 1]{};
     std::size_t arg_bytes = measure_args<0>(cstring_sizes, args...);
@@ -427,7 +441,7 @@ public:
       }
       invoke_cb = false;
       if constexpr (FMTLOG_BLOCK != 0) {
-        if (destroyed_.load(std::memory_order_acquire)) [[unlikely]] {
+        if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
           return;
         }
         std::this_thread::yield();
@@ -442,7 +456,7 @@ public:
                                               const std::source_location& loc, Level lv,
                                               fmt::format_string<FormatArgType<Args>...> fmt_str,
                                               Args&&... args) noexcept {
-    Engine* eng = try_instance();
+    Engine* eng = fast_instance();
     if (eng == nullptr) [[unlikely]] {
       return;
     }
@@ -465,7 +479,7 @@ public:
   template <typename... Args>
   void log_once(const std::source_location& loc, Level lv, fmt::format_string<Args...> fmt_str,
                 Args&&... args) noexcept {
-    if (destroyed_.load(std::memory_order_relaxed)) [[unlikely]] {
+    if (g_destroyed.load(std::memory_order_relaxed)) [[unlikely]] {
       return;
     }
     int64_t tsc = tscns_.rdtsc();
@@ -521,7 +535,7 @@ public:
       }
       invoke_cb = false;
       if constexpr (FMTLOG_BLOCK != 0) {
-        if (destroyed_.load(std::memory_order_acquire)) [[unlikely]] {
+        if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
           return;
         }
         std::this_thread::yield();
@@ -888,8 +902,6 @@ private:
     poll_locked(true);
   }
 
-  static inline std::atomic<bool> destroyed_{false};
-
   TSCNS tscns_;
   DateCache date_cache_;
   HeaderPattern pattern_;
@@ -897,7 +909,6 @@ private:
   MemoryBuffer membuf_;
   std::string once_loc_buf_;
 
-  std::atomic<Level> current_level_{Level::Info};
   std::atomic<int64_t> poll_interval_ns_{1'000'000};
 
   std::mutex log_info_mutex_;

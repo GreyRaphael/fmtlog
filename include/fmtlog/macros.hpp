@@ -18,7 +18,7 @@
     if (!::fmtlog::check_level(level)) {                                                           \
       break;                                                                                       \
     }                                                                                              \
-    auto* fmtlog_eng = ::fmtlog::detail::Engine::try_instance();                                   \
+    auto* fmtlog_eng = ::fmtlog::detail::Engine::fast_instance();                                  \
     if (fmtlog_eng == nullptr) [[unlikely]] {                                                      \
       break;                                                                                       \
     }                                                                                              \
@@ -45,7 +45,7 @@
     if (!::fmtlog::check_level(level)) {                                                           \
       break;                                                                                       \
     }                                                                                              \
-    if (auto* fmtlog_eng = ::fmtlog::detail::Engine::try_instance()) {                             \
+    if (auto* fmtlog_eng = ::fmtlog::detail::Engine::fast_instance()) {                            \
       fmtlog_eng->log_once(::std::source_location::current(), (level),                             \
                            (format) __VA_OPT__(, ) __VA_ARGS__);                                   \
     }                                                                                              \
