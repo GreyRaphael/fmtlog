@@ -38,8 +38,8 @@ jobs:
             cxx: clang++
             build_type: Release
             header_only: "ON"
-          - name: Windows MSVC Release
-            os: windows-latest
+          - name: Windows VS2022 Release
+            os: windows-2022
             cc: ""
             cxx: ""
             build_type: Release

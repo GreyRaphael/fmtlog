@@ -28,6 +28,7 @@ add_library(fmtlog::fmtlog ALIAS fmtlog)
 target_compile_features(fmtlog INTERFACE cxx_std_20)
 target_include_directories(fmtlog INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 if(MSVC)
+  # Enable C++20 conforming __VA_OPT__ preprocessor and UTF-8 charset for {fmt}
   target_compile_options(fmtlog INTERFACE /Zc:preprocessor /utf-8)
 endif()
 
