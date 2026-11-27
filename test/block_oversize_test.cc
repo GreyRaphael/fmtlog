@@ -1,19 +1,11 @@
 #define FMTLOG_BLOCK 1
 #define FMTLOG_QUEUE_SIZE 4096
 #include "fmtlog/fmtlog.hpp"
+#include "test_util.hpp"
 
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
-
-#define CHECK(expr)                                                                                \
-  do {                                                                                             \
-    if (!(expr)) {                                                                                 \
-      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #expr, __FILE__, __LINE__);               \
-      std::abort();                                                                                \
-    }                                                                                              \
-  } while (false)
 
 static std::atomic<int> g_qfull_calls{0};
 

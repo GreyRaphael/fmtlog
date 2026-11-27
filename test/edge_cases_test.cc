@@ -1,21 +1,13 @@
 #include "fmtlog/fmtlog.hpp"
 #include "odr_helper.hpp"
+#include "test_util.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
-
-#define CHECK(expr)                                                                                \
-  do {                                                                                             \
-    if (!(expr)) {                                                                                 \
-      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #expr, __FILE__, __LINE__);               \
-      std::abort();                                                                                \
-    }                                                                                              \
-  } while (false)
 
 static std::atomic<uint64_t> g_cb_count{0};
 static void counting_cb(const fmtlog::RecordView&) {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "fmtlog/config.hpp"
-#include "fmtlog/detail/codec.hpp"
 
 #include <cerrno>
 #include <cstddef>

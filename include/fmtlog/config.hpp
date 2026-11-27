@@ -53,6 +53,10 @@ static_assert(FMTLOG_QUEUE_SIZE >= 4096, "FMTLOG_QUEUE_SIZE must be at least 409
 
 namespace fmtlog {
 
+namespace detail {
+using MemoryBuffer = fmt::basic_memory_buffer<char, 10000>;
+} // namespace detail
+
 inline constexpr std::size_t kCacheLineSize = 64;
 
 enum class Level : uint8_t

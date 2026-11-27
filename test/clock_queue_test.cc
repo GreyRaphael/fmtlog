@@ -2,21 +2,14 @@
 #include "fmtlog/detail/clock.hpp"
 #include "fmtlog/detail/spsc_queue.hpp"
 
+#include "test_util.hpp"
+
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <thread>
 #include <vector>
-
-#define CHECK(expr)                                                                                \
-  do {                                                                                             \
-    if (!(expr)) {                                                                                 \
-      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #expr, __FILE__, __LINE__);               \
-      std::abort();                                                                                \
-    }                                                                                              \
-  } while (false)
 
 static void test_queue_basic_and_oversize() {
   using Q = fmtlog::detail::SPSCVarQueue;

@@ -268,6 +268,7 @@ include/fmtlog/
     ├── spsc_queue.hpp      # std::atomic_ref 无锁变长 SPSC 环形队列
     ├── codec.hpp           # C++20 Concepts 类型分发与对齐安全编解码引擎
     ├── pattern.hpp         # 紧凑槽位 HeaderPattern 编译器与格式化器
+    ├── registry.hpp        # 日志站点注册表、TLS 调用点缓存与限流分块表
     ├── sink.hpp            # 二进制模式 FILE* 写入器与刷盘策略
     └── engine.hpp          # Construct-on-First-Use 核心引擎、最小堆归并、jthread 轮询
 ```

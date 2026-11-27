@@ -2,23 +2,16 @@
 #include "fmtlog/detail/pattern.hpp"
 #include "fmtlog/detail/sink.hpp"
 
+#include "test_util.hpp"
+
 #include <fmt/ranges.h>
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#define CHECK(expr)                                                                                \
-  do {                                                                                             \
-    if (!(expr)) {                                                                                 \
-      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #expr, __FILE__, __LINE__);               \
-      std::abort();                                                                                \
-    }                                                                                              \
-  } while (false)
 
 struct NonTrivialTracker
 {

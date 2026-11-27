@@ -2,7 +2,6 @@
 
 #include "fmtlog/config.hpp"
 #include "fmtlog/detail/clock.hpp"
-#include "fmtlog/detail/codec.hpp"
 
 #include <array>
 #include <cstdint>

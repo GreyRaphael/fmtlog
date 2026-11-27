@@ -1,20 +1,12 @@
 #define FMTLOG_BLOCK 1
 #include "fmtlog/fmtlog.hpp"
+#include "test_util.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <thread>
 #include <vector>
-
-#define CHECK(expr)                                                                                \
-  do {                                                                                             \
-    if (!(expr)) {                                                                                 \
-      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #expr, __FILE__, __LINE__);               \
-      std::abort();                                                                                \
-    }                                                                                              \
-  } while (false)
 
 int main() {
   using namespace std::chrono_literals;

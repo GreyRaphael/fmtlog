@@ -1,17 +1,9 @@
 #define FMTLOG_NO_SHORT_MACROS
 #define FMTLOG_ACTIVE_LEVEL FMTLOG_LEVEL_WARN
 #include "fmtlog/fmtlog.hpp"
+#include "test_util.hpp"
 
 #include <cstdio>
-#include <cstdlib>
-
-#define CHECK(expr)                                                                                \
-  do {                                                                                             \
-    if (!(expr)) {                                                                                 \
-      std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #expr, __FILE__, __LINE__);               \
-      std::abort();                                                                                \
-    }                                                                                              \
-  } while (false)
 
 int main() {
   // Verify short macro names do NOT collide with user identifiers when FMTLOG_NO_SHORT_MACROS is set.

@@ -4,18 +4,17 @@
 #include "fmtlog/detail/clock.hpp"
 #include "fmtlog/detail/codec.hpp"
 #include "fmtlog/detail/pattern.hpp"
+#include "fmtlog/detail/registry.hpp"
 #include "fmtlog/detail/sink.hpp"
 #include "fmtlog/detail/spsc_queue.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <mutex>
 #include <source_location>
@@ -23,7 +22,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -90,11 +88,6 @@ inline constinit thread_local ThreadBuffer* g_tls_buffer = nullptr;
 class Engine
 {
 public:
-  using FormatToFn = const char* (*)(fmt::string_view fmt_str, const char* data, MemoryBuffer& out);
-
-  static constexpr uint32_t kFirstDynamicLogId = 6;
-  static constexpr uint32_t kDroppedLogId = 5;
-
   static Engine& instance() {
     static Engine inst;
     return inst;
@@ -102,42 +95,29 @@ public:
 
   static FMTLOG_ALWAYS_INLINE Engine* fast_instance() noexcept {
     Engine* eng = g_fast_engine.load(std::memory_order_acquire);
-    if (eng != nullptr) [[likely]] {
-      return eng;
-    }
-    return try_instance();
+    return (eng != nullptr) ? eng : try_instance();
   }
 
   static Engine* try_instance() noexcept {
-    if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
-      return nullptr;
-    }
-    return &instance();
+    return g_destroyed.load(std::memory_order_acquire) ? nullptr : &instance();
   }
 
-  static bool is_destroyed() noexcept { return g_destroyed.load(std::memory_order_acquire); }
-
-  static ThreadBuffer*& tls_buffer() noexcept { return g_tls_buffer; }
-
-  static ThreadBufferOwner& tls_owner() noexcept {
-    static thread_local ThreadBufferOwner owner;
-    return owner;
+  static FMTLOG_ALWAYS_INLINE bool check_level_fast(Level lv) noexcept {
+#ifdef FMTLOG_NO_CHECK_LEVEL
+    (void)lv;
+    return !g_destroyed.load(std::memory_order_relaxed);
+#else
+    return static_cast<uint8_t>(lv) >=
+           static_cast<uint8_t>(g_current_level.load(std::memory_order_relaxed));
+#endif
   }
 
   Engine() {
     tscns_.init();
     g_current_level.store(Level::Info, std::memory_order_relaxed);
-    std::FILE* default_fp = stdout;
     uint64_t errs = 0;
-    sink_.set_file(default_fp, false, membuf_, errs);
-
-    log_infos_.reserve(64);
-    bg_log_infos_.reserve(128);
-    // Slots 0..4 reserved for Level::Debug..Level::Off (used by log_once), slot 5 for dropped sentinel.
-    for (uint8_t lv = 0; lv <= static_cast<uint8_t>(Level::Off); ++lv) {
-      bg_log_infos_.emplace_back(nullptr, std::string{}, nullptr, 0, nullptr, static_cast<Level>(lv));
-    }
-    bg_log_infos_.emplace_back(nullptr, std::string{}, nullptr, 0, nullptr, Level::Off);
+    sink_.set_file(stdout, false, membuf_, errs);
+    record_sink_errors(errs);
 
     thread_buffers_.reserve(16);
     bg_thread_buffers_.reserve(16);
@@ -152,6 +132,7 @@ public:
     g_destroyed.store(true, std::memory_order_release);
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
     release_all_buffers_locked();
+    registry_.release_rate_limits();
   }
 
   Engine(const Engine&) = delete;
@@ -172,15 +153,12 @@ public:
 
     uint64_t errs = 0;
     if (cfg.filename != nullptr) {
-      std::FILE* fp = FileSink::open_file_checked(cfg.filename, cfg.truncate);
-      sink_.set_file(fp, true, membuf_, errs);
+      sink_.set_file(FileSink::open_file_checked(cfg.filename, cfg.truncate), true, membuf_, errs);
     }
     else if (cfg.file != nullptr) {
       sink_.set_file(cfg.file, cfg.manage_file, membuf_, errs);
     }
-    if (errs > 0) {
-      write_errors_.fetch_add(errs, std::memory_order_relaxed);
-    }
+    record_sink_errors(errs);
 
     if (cfg.auto_start) {
       start_polling(cfg.poll_interval);
@@ -194,33 +172,14 @@ public:
     poll_locked(true);
     uint64_t errs = 0;
     sink_.close(membuf_, errs);
-    if (errs > 0) {
-      write_errors_.fetch_add(errs, std::memory_order_relaxed);
-    }
+    record_sink_errors(errs);
   }
-
-  static FMTLOG_ALWAYS_INLINE bool check_level_fast(Level lv) noexcept {
-#ifdef FMTLOG_NO_CHECK_LEVEL
-    (void)lv;
-    return !g_destroyed.load(std::memory_order_relaxed);
-#else
-    return static_cast<uint8_t>(lv) >=
-           static_cast<uint8_t>(g_current_level.load(std::memory_order_relaxed));
-#endif
-  }
-
-  FMTLOG_ALWAYS_INLINE bool check_level(Level lv) const noexcept { return check_level_fast(lv); }
 
   void set_level(Level lv) noexcept { g_current_level.store(lv, std::memory_order_release); }
-
   Level get_level() const noexcept { return g_current_level.load(std::memory_order_acquire); }
 
   void preallocate() noexcept {
-    if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
-      return;
-    }
-    ThreadBuffer*& tb = tls_buffer();
-    if (tb != nullptr) return;
+    if (g_destroyed.load(std::memory_order_acquire) || g_tls_buffer != nullptr) return;
     auto* new_tb = new (std::nothrow) ThreadBuffer();
     if (new_tb == nullptr) [[unlikely]] {
       return;
@@ -234,7 +193,7 @@ public:
     new_tb->name_len = static_cast<uint8_t>(res.size);
     new_tb->name[new_tb->name_len] = '\0';
 
-    tb = new_tb;
+    g_tls_buffer = new_tb;
     tls_owner().tb = new_tb;
 
     std::lock_guard<std::mutex> guard(buffer_mutex_);
@@ -244,45 +203,33 @@ public:
 
   void set_thread_name(const char* name) noexcept {
     preallocate();
-    ThreadBuffer* tb = tls_buffer();
+    ThreadBuffer* tb = g_tls_buffer;
     if (tb == nullptr) return;
     fmt::string_view sv = (name != nullptr) ? fmt::string_view(name) : fmt::string_view("");
     std::lock_guard<std::mutex> lk(tb->name_mutex);
     std::size_t len = std::min(sv.size(), sizeof(tb->name) - 1);
-    if (len > 0) {
-      std::memcpy(tb->name, sv.data(), len);
-    }
+    if (len > 0) std::memcpy(tb->name, sv.data(), len);
     tb->name[len] = '\0';
     tb->name_len = static_cast<uint8_t>(len);
     tb->name_ver.fetch_add(1, std::memory_order_release);
   }
 
   void set_log_file(const char* filename, bool truncate) {
-    std::FILE* fp = FileSink::open_file_checked(filename, truncate);
-    std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
-    uint64_t errs = 0;
-    sink_.set_file(fp, true, membuf_, errs);
-    if (errs > 0) {
-      write_errors_.fetch_add(errs, std::memory_order_relaxed);
-    }
+    set_log_file(FileSink::open_file_checked(filename, truncate), true);
   }
 
   void set_log_file(std::FILE* fp, bool manage) {
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
     uint64_t errs = 0;
     sink_.set_file(fp, manage, membuf_, errs);
-    if (errs > 0) {
-      write_errors_.fetch_add(errs, std::memory_order_relaxed);
-    }
+    record_sink_errors(errs);
   }
 
   void close_log_file() noexcept {
     std::lock_guard<std::recursive_mutex> lk(poll_mutex_);
     uint64_t errs = 0;
     sink_.close(membuf_, errs);
-    if (errs > 0) {
-      write_errors_.fetch_add(errs, std::memory_order_relaxed);
-    }
+    record_sink_errors(errs);
   }
 
   void set_header_pattern(const char* pattern) {
@@ -346,116 +293,41 @@ public:
     };
   }
 
-  template <typename... Args>
-  void register_log_info(std::atomic<uint32_t>& site_id, FormatToFn fn,
-                         const std::source_location& loc, Level lv, std::string unnamed_fmt) {
-    std::lock_guard<std::mutex> lk(log_info_mutex_);
-    if (site_id.load(std::memory_order_relaxed) != 0) return;
-    uint32_t id = next_log_id_++;
-    log_infos_.emplace_back(fn, std::move(unnamed_fmt), loc.file_name(), loc.line(),
-                            loc.function_name(), lv);
-    has_new_log_infos_.store(true, std::memory_order_release);
-    site_id.store(id, std::memory_order_release);
-  }
-
-  template <typename... Args>
-  uint32_t resolve_call_site_id(FormatToFn fn, const std::source_location& loc, Level lv,
-                                fmt::string_view fmt_str, const Args&... args) {
-    CallSiteKey key{loc.file_name(), fmt_str.data(), loc.line(), static_cast<uint8_t>(lv)};
-    std::lock_guard<std::mutex> lk(log_info_mutex_);
-    auto it = call_site_ids_.find(key);
-    if (it != call_site_ids_.end()) {
-      return it->second;
-    }
-    std::string unnamed = unname_format(fmt_str, args...);
-    FormatToFn resolved_fn = fn;
-    if constexpr (sizeof...(Args) == 0) {
-      if (std::string_view(unnamed).find_first_of("{}") == std::string_view::npos) {
-        resolved_fn = format_to_plain_text;
-      }
-    }
-    uint32_t id = next_log_id_++;
-    log_infos_.emplace_back(resolved_fn, std::move(unnamed), loc.file_name(), loc.line(),
-                            loc.function_name(), lv);
-    has_new_log_infos_.store(true, std::memory_order_release);
-    call_site_ids_.emplace(key, id);
-    return id;
-  }
-
-  std::atomic<int64_t>* get_rate_limit_slot(uint32_t log_id) noexcept {
-    constexpr uint32_t kChunkShift = 8;
-    constexpr uint32_t kChunkSize = 1u << kChunkShift;
-    uint32_t chunk_idx = log_id >> kChunkShift;
-    if (chunk_idx >= kMaxRateLimitChunks) [[unlikely]] {
-      return nullptr;
-    }
-    auto* chunk = rate_limit_chunks_[chunk_idx].load(std::memory_order_acquire);
-    if (chunk == nullptr) [[unlikely]] {
-      std::lock_guard<std::mutex> lk(rate_limit_alloc_mutex_);
-      chunk = rate_limit_chunks_[chunk_idx].load(std::memory_order_relaxed);
-      if (chunk == nullptr) {
-        chunk = new (std::nothrow) std::array<std::atomic<int64_t>, kChunkSize>{};
-        if (chunk == nullptr) return nullptr;
-        rate_limit_chunks_[chunk_idx].store(chunk, std::memory_order_release);
-      }
-    }
-    return &(*chunk)[log_id & (kChunkSize - 1)];
-  }
+  SiteRegistry& registry() noexcept { return registry_; }
+  TSCNS& tscns() noexcept { return tscns_; }
 
   template <typename... Args>
   FMTLOG_ALWAYS_INLINE void log(uint32_t log_id, int64_t tsc, Level lv, Args&&... args) noexcept {
     (void)lv;
     constexpr std::size_t kCstrCount = fmt::detail::count<(CStringArg<Args>)...>();
     std::size_t cstring_sizes[kCstrCount > 0 ? kCstrCount : 1]{};
-    std::size_t arg_bytes = measure_args<0>(cstring_sizes, args...);
-    std::size_t payload_sz = sizeof(int64_t) + arg_bytes;
+    std::size_t payload_sz = sizeof(int64_t) + measure_args<0>(cstring_sizes, args...);
 
-    if (payload_sz > SPSCVarQueue::max_payload_size()) [[unlikely]] {
-      dropped_.fetch_add(1, std::memory_order_relaxed);
-      notify_queue_full();
+    auto* header = try_alloc_slot(payload_sz);
+    if (header == nullptr) [[unlikely]] {
       return;
     }
 
     auto alloc_sz = static_cast<uint32_t>(payload_sz);
-    bool invoke_cb = true;
-    SPSCVarQueue::MsgHeader* header = nullptr;
-    do {
-      header = alloc_msg(alloc_sz, invoke_cb);
-      if (header != nullptr) [[likely]] {
-        char* out = header->payload();
-        std::memcpy(out, &tsc, sizeof(int64_t));
-        out += sizeof(int64_t);
+    char* out = header->payload();
+    std::memcpy(out, &tsc, sizeof(int64_t));
+    out += sizeof(int64_t);
 
-        if constexpr (can_encode_nothrow<Args...>()) {
-          encode_args<0>(cstring_sizes, out, std::forward<Args>(args)...);
-          header->log_id = log_id;
-          header->publish(alloc_sz);
-        }
-        else {
-          try {
-            encode_args<0>(cstring_sizes, out, std::forward<Args>(args)...);
-            header->log_id = log_id;
-            header->publish(alloc_sz);
-          }
-          catch (...) {
-            // Keep SPSC ring consistent so subsequent messages are never blocked.
-            header->log_id = kDroppedLogId;
-            header->publish(alloc_sz);
-            dropped_.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        return;
+    if constexpr (can_encode_nothrow<Args...>()) {
+      encode_args<0>(cstring_sizes, out, std::forward<Args>(args)...);
+      header->log_id = log_id;
+    }
+    else {
+      try {
+        encode_args<0>(cstring_sizes, out, std::forward<Args>(args)...);
+        header->log_id = log_id;
       }
-      invoke_cb = false;
-      if constexpr (FMTLOG_BLOCK != 0) {
-        if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
-          return;
-        }
-        std::this_thread::yield();
+      catch (...) {
+        header->log_id = SiteRegistry::kDroppedLogId;
+        dropped_.fetch_add(1, std::memory_order_relaxed);
       }
-    } while (FMTLOG_BLOCK);
-
-    dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+    header->publish(alloc_sz);
   }
 
   template <typename... Args>
@@ -477,7 +349,7 @@ public:
             fn = format_to_plain_text;
           }
         }
-        eng->register_log_info(site_id, fn, loc, lv, std::move(unnamed));
+        eng->registry_.register_site(site_id, fn, loc, lv, std::move(unnamed));
         id = site_id.load(std::memory_order_acquire);
       }
       catch (...) {
@@ -485,8 +357,7 @@ public:
         return;
       }
     }
-    int64_t tsc = TSCNS::rdtsc();
-    eng->log(id, tsc, lv, std::forward<Args>(args)...);
+    eng->log(id, TSCNS::rdtsc(), lv, std::forward<Args>(args)...);
   }
 
 #if FMTLOG_ENABLE_COMPILE
@@ -503,12 +374,12 @@ public:
       try {
         if constexpr (has_named_args<Args...>()) {
           constexpr fmt::string_view sv = static_cast<fmt::string_view>(CompiledStr());
-          eng->register_log_info(site_id, format_to_buffer<Args...>, loc, lv,
-                                 unname_format(sv, args...));
+          eng->registry_.register_site(site_id, format_to_buffer<Args...>, loc, lv,
+                                       unname_format(sv, args...));
         }
         else {
-          eng->register_log_info(site_id, format_to_buffer_compiled<CompiledStr, Args...>, loc, lv,
-                                 std::string{});
+          eng->registry_.register_site(site_id, format_to_buffer_compiled<CompiledStr, Args...>,
+                                       loc, lv, std::string{});
         }
         id = site_id.load(std::memory_order_acquire);
       }
@@ -517,41 +388,23 @@ public:
         return;
       }
     }
-    int64_t tsc = TSCNS::rdtsc();
-    eng->log(id, tsc, lv, std::forward<Args>(args)...);
+    eng->log(id, TSCNS::rdtsc(), lv, std::forward<Args>(args)...);
   }
 #endif
 
   template <typename... Args>
   void log_once(const std::source_location& loc, Level lv, fmt::format_string<Args...> fmt_str,
                 Args&&... args) noexcept {
-    if (g_destroyed.load(std::memory_order_relaxed)) [[unlikely]] {
-      return;
-    }
-    int64_t tsc = tscns_.rdtsc();
-    auto& buf = tls_once_buf();
-    buf.clear();
-    try {
+    log_once_impl(loc, lv, [&](MemoryBuffer& buf) {
       fmt::vformat_to(fmt::appender(buf), fmt_str.str, fmt::make_format_args(args...));
-    }
-    catch (...) {
-      dropped_.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    push_once_record(tsc, loc, lv, fmt::string_view(buf.data(), buf.size()));
+    });
   }
 
 #if FMTLOG_ENABLE_COMPILE
   template <typename CompiledStr, typename... Args>
   void log_once_compiled(const std::source_location& loc, Level lv, CompiledStr,
                          Args&&... args) noexcept {
-    if (g_destroyed.load(std::memory_order_relaxed)) [[unlikely]] {
-      return;
-    }
-    int64_t tsc = tscns_.rdtsc();
-    auto& buf = tls_once_buf();
-    buf.clear();
-    try {
+    log_once_impl(loc, lv, [&](MemoryBuffer& buf) {
       if constexpr (has_named_args<Args...>()) {
         constexpr fmt::string_view sv = static_cast<fmt::string_view>(CompiledStr());
         fmt::vformat_to(fmt::appender(buf), sv, fmt::make_format_args(args...));
@@ -559,106 +412,11 @@ public:
       else {
         CompiledFormatterFinish<CompiledStr>{}(buf, args...);
       }
-    }
-    catch (...) {
-      dropped_.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    push_once_record(tsc, loc, lv, fmt::string_view(buf.data(), buf.size()));
+    });
   }
 #endif
 
-  TSCNS& tscns() noexcept { return tscns_; }
-
 private:
-  static MemoryBuffer& tls_once_buf() noexcept {
-    static thread_local MemoryBuffer buf;
-    return buf;
-  }
-
-  void push_once_record(int64_t tsc, const std::source_location& loc, Level lv,
-                        fmt::string_view body) noexcept {
-    const char* file = loc.file_name();
-    const char* func = loc.function_name();
-    uint32_t line = loc.line();
-    constexpr std::size_t kMetaBytes =
-      sizeof(int64_t) + sizeof(const char*) + sizeof(const char*) + sizeof(uint32_t);
-    std::size_t payload_sz = kMetaBytes + body.size();
-
-    if (payload_sz > SPSCVarQueue::max_payload_size()) [[unlikely]] {
-      dropped_.fetch_add(1, std::memory_order_relaxed);
-      notify_queue_full();
-      return;
-    }
-
-    auto alloc_sz = static_cast<uint32_t>(payload_sz);
-    bool invoke_cb = true;
-    do {
-      if (auto* header = alloc_msg(alloc_sz, invoke_cb)) [[likely]] {
-        char* out = header->payload();
-        std::memcpy(out, &tsc, sizeof(int64_t));
-        out += sizeof(int64_t);
-        std::memcpy(out, &file, sizeof(const char*));
-        out += sizeof(const char*);
-        std::memcpy(out, &func, sizeof(const char*));
-        out += sizeof(const char*);
-        std::memcpy(out, &line, sizeof(uint32_t));
-        out += sizeof(uint32_t);
-        if (body.size() > 0) {
-          std::memcpy(out, body.data(), body.size());
-        }
-        header->log_id = static_cast<uint32_t>(lv);
-        header->publish(alloc_sz);
-        return;
-      }
-      invoke_cb = false;
-      if constexpr (FMTLOG_BLOCK != 0) {
-        if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
-          return;
-        }
-        std::this_thread::yield();
-      }
-    } while (FMTLOG_BLOCK);
-
-    dropped_.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  struct StaticLogInfo
-  {
-    StaticLogInfo(FormatToFn fn, std::string fmt_str, const char* f, uint32_t l, const char* func_p,
-                  Level lv)
-      : format_to_fn(fn)
-      , format_string(std::move(fmt_str))
-      , file(f)
-      , function(func_p != nullptr ? func_p : "")
-      , line(l)
-      , level(lv) {}
-
-    void prepare_location() {
-      if (location_ready || file == nullptr) return;
-      fmt::format_to(std::back_inserter(location), "{}:{}", file, line);
-      std::size_t slash = std::string_view(file).find_last_of("/\\");
-      base_pos = (slash == std::string_view::npos) ? 0 : (slash + 1);
-      location_ready = true;
-    }
-
-    fmt::string_view short_location() const noexcept {
-      return fmt::string_view(location.data() + base_pos, location.size() - base_pos);
-    }
-
-    fmt::string_view full_location() const noexcept { return location; }
-
-    FormatToFn format_to_fn{nullptr};
-    std::string format_string;
-    const char* file{nullptr};
-    fmt::string_view function;
-    uint32_t line{0};
-    Level level{Level::Info};
-    std::string location;
-    std::size_t base_pos{0};
-    bool location_ready{false};
-  };
-
   struct HeapNode
   {
     explicit HeapNode(ThreadBuffer* buffer) : tb(buffer) {}
@@ -677,39 +435,98 @@ private:
     }
   };
 
-  struct CallSiteKey
-  {
-    const char* file;
-    const char* fmt_ptr;
-    uint32_t line;
-    uint8_t level;
+  static ThreadBufferOwner& tls_owner() noexcept {
+    static thread_local ThreadBufferOwner owner;
+    return owner;
+  }
 
-    bool operator==(const CallSiteKey& o) const noexcept {
-      return file == o.file && fmt_ptr == o.fmt_ptr && line == o.line && level == o.level;
+  static MemoryBuffer& tls_once_buf() noexcept {
+    static thread_local MemoryBuffer buf;
+    return buf;
+  }
+
+  void record_sink_errors(uint64_t errs) noexcept {
+    if (errs > 0) {
+      write_errors_.fetch_add(errs, std::memory_order_relaxed);
     }
-  };
+  }
 
-  struct CallSiteHash
-  {
-    std::size_t operator()(const CallSiteKey& k) const noexcept {
-      auto h = reinterpret_cast<std::uintptr_t>(k.fmt_ptr) ^
-               (reinterpret_cast<std::uintptr_t>(k.file) >> 3) ^
-               (static_cast<std::uintptr_t>(k.line) * 0x9e3779b97f4a7c15ULL) ^
-               static_cast<std::uintptr_t>(k.level);
-      h ^= (h >> 16);
-      return static_cast<std::size_t>(h);
+  FMTLOG_ALWAYS_INLINE SPSCVarQueue::MsgHeader* try_alloc_slot(std::size_t payload_sz) noexcept {
+    if (payload_sz > SPSCVarQueue::max_payload_size()) [[unlikely]] {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      notify_queue_full();
+      return nullptr;
     }
-  };
 
-  static constexpr uint32_t kMaxRateLimitChunks = 4096;
-  using RateLimitChunk = std::array<std::atomic<int64_t>, 256>;
+    auto alloc_sz = static_cast<uint32_t>(payload_sz);
+    bool invoke_cb = true;
+    do {
+      if (auto* header = alloc_msg(alloc_sz, invoke_cb)) [[likely]] {
+        return header;
+      }
+      invoke_cb = false;
+      if constexpr (FMTLOG_BLOCK != 0) {
+        if (g_destroyed.load(std::memory_order_acquire)) [[unlikely]] {
+          return nullptr;
+        }
+        std::this_thread::yield();
+      }
+    } while (FMTLOG_BLOCK);
+
+    dropped_.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+  }
+
+  template <typename FormatBodyFn>
+  void log_once_impl(const std::source_location& loc, Level lv, FormatBodyFn&& fn) noexcept {
+    if (g_destroyed.load(std::memory_order_relaxed)) [[unlikely]] {
+      return;
+    }
+    int64_t tsc = TSCNS::rdtsc();
+    auto& buf = tls_once_buf();
+    buf.clear();
+    try {
+      fn(buf);
+    }
+    catch (...) {
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+
+    const char* file = loc.file_name();
+    const char* func = loc.function_name();
+    uint32_t line = loc.line();
+    constexpr std::size_t kMetaBytes =
+      sizeof(int64_t) + sizeof(const char*) + sizeof(const char*) + sizeof(uint32_t);
+    std::size_t payload_sz = kMetaBytes + buf.size();
+
+    auto* header = try_alloc_slot(payload_sz);
+    if (header == nullptr) [[unlikely]] {
+      return;
+    }
+
+    char* out = header->payload();
+    std::memcpy(out, &tsc, sizeof(int64_t));
+    out += sizeof(int64_t);
+    std::memcpy(out, &file, sizeof(const char*));
+    out += sizeof(const char*);
+    std::memcpy(out, &func, sizeof(const char*));
+    out += sizeof(const char*);
+    std::memcpy(out, &line, sizeof(uint32_t));
+    out += sizeof(uint32_t);
+    if (buf.size() > 0) {
+      std::memcpy(out, buf.data(), buf.size());
+    }
+    header->log_id = static_cast<uint32_t>(lv);
+    header->publish(static_cast<uint32_t>(payload_sz));
+  }
 
   FMTLOG_ALWAYS_INLINE SPSCVarQueue::MsgHeader* alloc_msg(uint32_t size,
                                                           bool invoke_qfull_cb) noexcept {
-    ThreadBuffer* tb = tls_buffer();
+    ThreadBuffer* tb = g_tls_buffer;
     if (tb == nullptr) [[unlikely]] {
       preallocate();
-      tb = tls_buffer();
+      tb = g_tls_buffer;
       if (tb == nullptr) return nullptr;
     }
     auto* ret = tb->queue.alloc(size);
@@ -727,23 +544,7 @@ private:
       cb = q_full_cb_;
       arg = q_full_cb_arg_;
     }
-    if (cb != nullptr) {
-      cb(arg);
-    }
-  }
-
-  void drain_pending_log_infos() {
-    if (!has_new_log_infos_.load(std::memory_order_acquire)) return;
-    std::vector<StaticLogInfo> pending;
-    {
-      std::lock_guard<std::mutex> lk(log_info_mutex_);
-      has_new_log_infos_.store(false, std::memory_order_relaxed);
-      pending.swap(log_infos_);
-    }
-    for (auto& info : pending) {
-      info.prepare_location();
-      bg_log_infos_.push_back(std::move(info));
-    }
+    if (cb != nullptr) cb(arg);
   }
 
   void drain_pending_thread_buffers() {
@@ -762,15 +563,9 @@ private:
   void release_all_buffers_locked() noexcept {
     drain_pending_thread_buffers();
     for (auto& node : bg_thread_buffers_) {
-      if (node.tb != nullptr) {
-        node.tb->release_ref();
-      }
+      if (node.tb != nullptr) node.tb->release_ref();
     }
     bg_thread_buffers_.clear();
-    for (uint32_t i = 0; i < kMaxRateLimitChunks; ++i) {
-      auto* chunk = rate_limit_chunks_[i].exchange(nullptr, std::memory_order_relaxed);
-      delete chunk;
-    }
   }
 
   void adjust_heap(std::size_t i) noexcept {
@@ -801,7 +596,7 @@ private:
   }
 
   void handle_log(fmt::string_view thread_name, const SPSCVarQueue::MsgHeader* header) {
-    if (header->log_id == kDroppedLogId) [[unlikely]] {
+    if (header->log_id == SiteRegistry::kDroppedLogId) [[unlikely]] {
       return;
     }
     const char* data = header->payload();
@@ -810,14 +605,13 @@ private:
     std::memcpy(&tsc, data, sizeof(int64_t));
     data += sizeof(int64_t);
 
-    StaticLogInfo& info = bg_log_infos_[header->log_id];
+    StaticLogInfo& info = registry_[header->log_id];
     fmt::string_view short_loc;
     fmt::string_view full_loc;
     std::size_t base_pos = 0;
     fmt::string_view func_name;
 
     if (info.format_to_fn == nullptr) {
-      // log_once record
       const char* file = nullptr;
       const char* func = nullptr;
       uint32_t line = 0;
@@ -861,7 +655,7 @@ private:
 
     if (log_cb_ != nullptr &&
         static_cast<uint8_t>(info.level) >= static_cast<uint8_t>(min_cb_level_)) {
-      RecordView rec{
+      log_cb_(RecordView{
         .timestamp_ns = ts_ns,
         .level = info.level,
         .location = full_loc,
@@ -871,8 +665,7 @@ private:
         .message = fmt::string_view(membuf_.data() + header_pos, membuf_.size() - header_pos),
         .body_pos = body_pos - header_pos,
         .file_pos = sink_.file_pos() + header_pos,
-      };
-      log_cb_(rec);
+      });
     }
 
     membuf_.push_back('\n');
@@ -887,16 +680,14 @@ private:
   void flush_sink() noexcept {
     uint64_t errs = 0;
     sink_.flush(membuf_, errs);
-    if (errs > 0) {
-      write_errors_.fetch_add(errs, std::memory_order_relaxed);
-    }
+    record_sink_errors(errs);
   }
 
   void poll_locked(bool force_flush) {
     tscns_.calibrate();
-    drain_pending_log_infos();
+    registry_.drain_pending();
     drain_pending_thread_buffers();
-    int64_t cutoff_tsc = tscns_.rdtsc();
+    int64_t cutoff_tsc = TSCNS::rdtsc();
 
     for (std::size_t i = 0; i < bg_thread_buffers_.size(); ++i) {
       auto& node = bg_thread_buffers_[i];
@@ -904,8 +695,6 @@ private:
         node.header = node.tb->queue.front();
       }
       if (node.header == nullptr && node.tb->should_deallocate.load(std::memory_order_acquire)) {
-        // Re-check front() after observing should_deallocate with acquire semantics
-        // so no final message emitted right before thread exit is ever missed.
         node.header = node.tb->queue.front();
         if (node.header == nullptr) {
           node.tb->release_ref();
@@ -924,9 +713,9 @@ private:
       if (h != nullptr) {
         node.refresh_name();
         do {
-          if (h->log_id >= bg_log_infos_.size()) [[unlikely]] {
-            drain_pending_log_infos();
-            if (h->log_id >= bg_log_infos_.size()) break;
+          if (h->log_id >= registry_.bg_size()) [[unlikely]] {
+            registry_.drain_pending();
+            if (h->log_id >= registry_.bg_size()) break;
           }
           int64_t msg_tsc = 0;
           std::memcpy(&msg_tsc, h->payload(), sizeof(int64_t));
@@ -970,9 +759,9 @@ private:
 
         top.refresh_name();
         do {
-          if (h->log_id >= bg_log_infos_.size()) [[unlikely]] {
-            drain_pending_log_infos();
-            if (h->log_id >= bg_log_infos_.size()) goto done_heap_drain;
+          if (h->log_id >= registry_.bg_size()) [[unlikely]] {
+            registry_.drain_pending();
+            if (h->log_id >= registry_.bg_size()) goto done_heap_drain;
           }
           handle_log(top.cached_name, h);
           top.tb->queue.pop();
@@ -1029,23 +818,14 @@ private:
   FileSink sink_;
   MemoryBuffer membuf_;
   std::string once_loc_buf_;
+  SiteRegistry registry_;
 
   std::atomic<int64_t> poll_interval_ns_{1'000'000};
-
-  std::mutex log_info_mutex_;
-  std::atomic<bool> has_new_log_infos_{false};
-  uint32_t next_log_id_{kFirstDynamicLogId};
-  std::vector<StaticLogInfo> log_infos_;
-  std::vector<StaticLogInfo> bg_log_infos_;
-  std::unordered_map<CallSiteKey, uint32_t, CallSiteHash> call_site_ids_;
 
   std::mutex buffer_mutex_;
   std::atomic<bool> has_new_thread_buffers_{false};
   std::vector<ThreadBuffer*> thread_buffers_;
   std::vector<HeapNode> bg_thread_buffers_;
-
-  std::mutex rate_limit_alloc_mutex_;
-  std::array<std::atomic<RateLimitChunk*>, kMaxRateLimitChunks> rate_limit_chunks_{};
 
   std::mutex qfull_cb_mutex_;
   QueueFullCallback q_full_cb_{nullptr};

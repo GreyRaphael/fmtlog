@@ -168,33 +168,15 @@ consteval bool need_call_dtor() noexcept {
   }
 }
 
-template <typename T>
-consteval bool is_trivially_serialized() noexcept {
-  using Raw = UnNamedType<T>;
-  return std::is_trivially_copyable_v<Raw>;
-}
-
-template <std::size_t Align>
-FMTLOG_ALWAYS_INLINE char* align_ptr_mut(char* p) noexcept {
+template <std::size_t Align, typename CharT>
+FMTLOG_ALWAYS_INLINE CharT* align_ptr(CharT* p) noexcept {
   if constexpr (Align <= 1) {
     return p;
   }
   else {
     auto addr = reinterpret_cast<std::uintptr_t>(p);
     addr = (addr + Align - 1) & ~(Align - 1);
-    return reinterpret_cast<char*>(addr);
-  }
-}
-
-template <std::size_t Align>
-FMTLOG_ALWAYS_INLINE const char* align_ptr_const(const char* p) noexcept {
-  if constexpr (Align <= 1) {
-    return p;
-  }
-  else {
-    auto addr = reinterpret_cast<std::uintptr_t>(p);
-    addr = (addr + Align - 1) & ~(Align - 1);
-    return reinterpret_cast<const char*>(addr);
+    return reinterpret_cast<CharT*>(addr);
   }
 }
 
@@ -317,7 +299,7 @@ FMTLOG_ALWAYS_INLINE char* encode_args(const std::size_t* cstring_sizes, char* o
     return encode_args<CstringIdx>(cstring_sizes, out + sizeof(Raw), std::forward<Args>(args)...);
   }
   else {
-    char* aligned = align_ptr_mut<alignof(Raw)>(out);
+    char* aligned = align_ptr<alignof(Raw)>(out);
     Raw* obj = std::construct_at(reinterpret_cast<Raw*>(aligned),
                                  forward_unwrapped(std::forward<Arg>(arg)));
     // If any subsequent argument throws during encoding, destroy obj cleanly.
@@ -337,8 +319,6 @@ FMTLOG_ALWAYS_INLINE char* encode_args(const std::size_t* cstring_sizes, char* o
     }
   }
 }
-
-using MemoryBuffer = fmt::basic_memory_buffer<char, 10000>;
 
 template <typename... Args>
 consteval bool has_named_args() noexcept {
@@ -428,7 +408,7 @@ const char* decode_and_format_step(const char* in, MemoryBuffer& out, fmt::strin
     }
   }
   else {
-    const char* aligned = align_ptr_const<alignof(Raw)>(in);
+    const char* aligned = align_ptr<alignof(Raw)>(in);
     auto* obj = const_cast<Raw*>(reinterpret_cast<const Raw*>(aligned));
     DestroyGuard<Raw> guard(need_call_dtor<Raw>() ? obj : nullptr);
     const char* next = aligned + sizeof(Raw);
