@@ -269,7 +269,7 @@ private:
       return;
     }
     if (manage) {
-      std::setbuf(fp, nullptr);
+      (void)std::setvbuf(fp, nullptr, _IONBF, 0);
       long pos = std::ftell(fp);
       fpos_ = (pos >= 0) ? static_cast<std::size_t>(pos) : 0;
     }

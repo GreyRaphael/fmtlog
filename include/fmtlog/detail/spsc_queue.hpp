@@ -15,10 +15,10 @@ FMTLOG_ALWAYS_INLINE void atomic_store_u32_relaxed(uint32_t& dst, uint32_t val) 
   std::atomic_ref<uint32_t>(dst).store(val, std::memory_order_relaxed);
 }
 FMTLOG_ALWAYS_INLINE uint32_t atomic_load_u32_acquire(const uint32_t& src) noexcept {
-  return std::atomic_ref<const uint32_t>(src).load(std::memory_order_acquire);
+  return std::atomic_ref<uint32_t>(const_cast<uint32_t&>(src)).load(std::memory_order_acquire);
 }
 FMTLOG_ALWAYS_INLINE uint32_t atomic_load_u32_relaxed(const uint32_t& src) noexcept {
-  return std::atomic_ref<const uint32_t>(src).load(std::memory_order_relaxed);
+  return std::atomic_ref<uint32_t>(const_cast<uint32_t&>(src)).load(std::memory_order_relaxed);
 }
 #else
 // Fallback for standard libraries lacking std::atomic_ref (e.g. older Apple Clang libc++).

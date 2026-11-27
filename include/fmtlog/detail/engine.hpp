@@ -25,10 +25,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
-#  include <processthreadsapi.h>
 #  include <windows.h>
 #elif defined(__APPLE__)
 #  include <pthread.h>
