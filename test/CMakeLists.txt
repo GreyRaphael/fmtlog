@@ -15,3 +15,15 @@ add_test(NAME smoke_test COMMAND smoke_test)
 add_executable(clock_queue_test clock_queue_test.cc)
 fmtlog_configure_test_target(clock_queue_test)
 add_test(NAME clock_queue_test COMMAND clock_queue_test)
+
+add_executable(codec_pattern_test codec_pattern_test.cc)
+fmtlog_configure_test_target(codec_pattern_test)
+add_test(NAME codec_pattern_test COMMAND codec_pattern_test)
+
+add_executable(api_test api_test.cc)
+fmtlog_configure_test_target(api_test)
+add_test(NAME api_test COMMAND api_test)
+
+add_executable(multithread_test multithread_test.cc)
+fmtlog_configure_test_target(multithread_test)
+add_test(NAME multithread_test COMMAND multithread_test)
