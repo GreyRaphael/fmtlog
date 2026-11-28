@@ -44,6 +44,21 @@ jobs:
             cxx: ""
             build_type: Release
             header_only: "ON"
+          - name: Linux GCC ASan+UBSan
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Debug
+            header_only: "ON"
+            cxx_flags: "-fsanitize=address,undefined -fno-omit-frame-pointer"
+          - name: Linux GCC TSan
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: RelWithDebInfo
+            header_only: "ON"
+            cxx_flags: "-fsanitize=thread -fno-omit-frame-pointer -Wno-tsan"
+            run_prefix: "setarch x86_64 -R"
 
     steps:
       - name: Checkout
@@ -58,9 +73,15 @@ jobs:
             export CC="${{ matrix.cc }}"
             export CXX="${{ matrix.cxx }}"
           fi
-          cmake -S . -B .build \
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          cmake_args=(
+            -S . -B .build
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
             -DFMTLOG_USE_HEADER_ONLY_FMT=${{ matrix.header_only }}
+          )
+          if [ -n "${{ matrix.cxx_flags }}" ]; then
+            cmake_args+=("-DCMAKE_CXX_FLAGS=${{ matrix.cxx_flags }}")
+          fi
+          cmake "${cmake_args[@]}"
 
       - name: Build
         shell: bash
@@ -68,7 +89,7 @@ jobs:
 
       - name: Run CTest
         shell: bash
-        run: ctest --test-dir .build -C ${{ matrix.build_type }} --output-on-failure
+        run: ${{ matrix.run_prefix }} ctest --test-dir .build -C ${{ matrix.build_type }} --output-on-failure
 
       - name: Run Examples
         shell: bash
@@ -83,16 +104,16 @@ jobs:
           )
           for ex in "${examples[@]}"; do
             if [ -f ".build/example/${ex}" ]; then
-              ".build/example/${ex}" > /dev/null
+              ${{ matrix.run_prefix }} ".build/example/${ex}" > /dev/null
             elif [ -f ".build/example/${{ matrix.build_type }}/${ex}.exe" ]; then
               ".build/example/${{ matrix.build_type }}/${ex}.exe" > /dev/null
             else
-              ".build/example/${{ matrix.build_type }}/${ex}" > /dev/null
+              ${{ matrix.run_prefix }} ".build/example/${{ matrix.build_type }}/${ex}" > /dev/null
             fi
           done
 
       - name: Standalone Compile Check (without CMake / disable FMT_COMPILE)
-        if: matrix.os == 'ubuntu-latest' && matrix.cxx == 'g++' && matrix.header_only == 'ON'
+        if: matrix.name == 'Linux GCC Release (header-only)'
         shell: bash
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -DFMTLOG_DISABLE_COMPILE \
